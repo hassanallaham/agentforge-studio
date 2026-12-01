@@ -219,7 +219,16 @@ export class TeamRunner extends EventEmitter {
           : null,
       };
 
-      this.emit('agent:start', { agentId: agent.id, agentName: agent.name, mode: 'sequential', stepNumber: idx + 1 });
+      const executionId = crypto.randomUUID();
+      this.emit('agent:start', {
+        executionId,
+        parentExecutionId: null,
+        agentId: agent.id,
+        agentName: agent.name,
+        mode: 'sequential',
+        stepNumber: idx + 1,
+        depth: 0,
+      });
 
       const result = await this._executeAgentStep({
         agent,
@@ -228,6 +237,8 @@ export class TeamRunner extends EventEmitter {
         sequenceInfo,
         ctx,
         depth: 0,
+        executionId,
+        parentExecutionId: null,
       });
 
       if (result.handoff) {
@@ -235,6 +246,7 @@ export class TeamRunner extends EventEmitter {
           from: agent.id,
           to: result.handoff.targetAgent,
           instructions: result.handoff.instructions,
+          executionId,
         });
         activeId = result.handoff.targetAgent;
         currentInput = `Handoff from ${agent.name}:\n${result.handoff.instructions}`;
@@ -245,6 +257,7 @@ export class TeamRunner extends EventEmitter {
           to: nextAgent.id,
           instructions: result.text || '',
           autoForwarded: true,
+          executionId,
         });
         activeId = nextAgent.id;
         currentInput = `Output from ${agent.name}:\n${result.text || ''}`;
@@ -270,8 +283,17 @@ export class TeamRunner extends EventEmitter {
 
     const workers = Array.from(this.agents.values()).filter((a) => a.id !== this.supervisorId);
     const extraTools = workers.length > 0 ? [this._createAskAgentTool(workers, ctx, 0)] : [];
+    const executionId = crypto.randomUUID();
 
-    this.emit('agent:start', { agentId: supervisor.id, agentName: supervisor.name, mode: 'hierarchical' });
+    this.emit('agent:start', {
+      executionId,
+      parentExecutionId: null,
+      agentId: supervisor.id,
+      agentName: supervisor.name,
+      mode: 'hierarchical',
+      role: 'supervisor',
+      depth: 0,
+    });
 
     const result = await this._executeAgentStep({
       agent: supervisor,
@@ -279,6 +301,8 @@ export class TeamRunner extends EventEmitter {
       extraTools,
       ctx,
       depth: 0,
+      executionId,
+      parentExecutionId: null,
     });
 
     const finalOutput = result.text || '';
@@ -317,7 +341,16 @@ export class TeamRunner extends EventEmitter {
         .map((m) => `[${m.from} -> ${m.to}]: ${m.content}`)
         .join('\n');
 
-      this.emit('agent:start', { agentId: speaker.id, agentName: speaker.name, mode: 'autonomous' });
+      const executionId = crypto.randomUUID();
+      this.emit('agent:start', {
+        executionId,
+        parentExecutionId: null,
+        agentId: speaker.id,
+        agentName: speaker.name,
+        mode: 'autonomous',
+        role: 'peer',
+        depth: 0,
+      });
 
       const result = await this._executeAgentStep({
         agent: speaker,
@@ -330,6 +363,8 @@ export class TeamRunner extends EventEmitter {
         extraTools: this._createAutonomousTools(agentList, speaker.id),
         ctx,
         depth: 0,
+        executionId,
+        parentExecutionId: null,
       });
 
       if (result.finishedTask) {
@@ -372,6 +407,8 @@ export class TeamRunner extends EventEmitter {
     sequenceInfo = null,
     ctx,
     depth,
+    executionId = crypto.randomUUID(),
+    parentExecutionId = null,
   }: {
     agent: Agent;
     messages: ChatMessage[];
@@ -379,6 +416,8 @@ export class TeamRunner extends EventEmitter {
     sequenceInfo?: SequenceInfo | null;
     ctx: ExecutionContext;
     depth: number;
+    executionId?: string;
+    parentExecutionId?: string | null;
   }): Promise<AgentStepResult> {
     if (depth > ctx.maxRecursionDepth) {
       throw new GuardrailError(
@@ -386,6 +425,7 @@ export class TeamRunner extends EventEmitter {
       );
     }
 
+    const startedAt = Date.now();
     const allTools: ToolInstance[] = [...agent.tools, ...extraTools];
     const toolSchemas = allTools.map((t) => t.toOpenAISchema());
     const conversation: ChatMessage[] = [
@@ -401,6 +441,17 @@ export class TeamRunner extends EventEmitter {
       ...messages,
     ];
 
+    const emitComplete = () => {
+      this.emit('agent:complete', {
+        executionId,
+        parentExecutionId,
+        agentId: agent.id,
+        agentName: agent.name,
+        depth,
+        durationMs: Date.now() - startedAt,
+      });
+    };
+
     while (!ctx.abortController.signal.aborted) {
       ctx.incrementTurn();
 
@@ -409,10 +460,13 @@ export class TeamRunner extends EventEmitter {
         conversation,
         toolSchemas,
         ctx,
+        executionId,
+        parentExecutionId,
       });
       conversation.push(assistantMessage);
 
       if (!assistantMessage.tool_calls || assistantMessage.tool_calls.length === 0) {
+        emitComplete();
         return { text: assistantMessage.content };
       }
 
@@ -428,6 +482,8 @@ export class TeamRunner extends EventEmitter {
         const validation = parseAndValidateToolCall(toolCall, allTools);
         if (!validation.ok) {
           this.emit('agent:warning', {
+            executionId,
+            parentExecutionId,
             agentId: agent.id,
             reason: validation.errorMsg,
           });
@@ -439,6 +495,7 @@ export class TeamRunner extends EventEmitter {
 
         // Intercept Control-Flow Tools immediately
         if (toolInstance.name === 'handoff_to') {
+          emitComplete();
           return {
             handoff: {
               targetAgent: String(args.targetAgent),
@@ -447,6 +504,7 @@ export class TeamRunner extends EventEmitter {
           };
         }
         if (toolInstance.name === 'post_message') {
+          emitComplete();
           return {
             chatMessage: {
               to: String(args.to),
@@ -455,6 +513,7 @@ export class TeamRunner extends EventEmitter {
           };
         }
         if (toolInstance.name === 'finish_task') {
+          emitComplete();
           return {
             finishedTask: {
               finalAnswer: String(args.finalAnswer),
@@ -483,7 +542,12 @@ export class TeamRunner extends EventEmitter {
           const repeatCount = ctx.recordToolSignature(agent.id, toolInstance.name, args);
           if (repeatCount >= 2) {
             const warnMsg = `Warning: You already called "${toolInstance.name}" with these exact arguments. Use the previous result or try a different approach.`;
-            this.emit('agent:warning', { agentId: agent.id, reason: warnMsg });
+            this.emit('agent:warning', {
+              executionId,
+              parentExecutionId,
+              agentId: agent.id,
+              reason: warnMsg,
+            });
             return {
               role: 'tool',
               tool_call_id: toolCall.id,
@@ -496,6 +560,7 @@ export class TeamRunner extends EventEmitter {
             const approvalId = crypto.randomUUID();
             this.emit('agent:approval_required', {
               runId: ctx.runId,
+              executionId,
               approvalId,
               agentId: agent.id,
               agentName: agent.name,
@@ -512,6 +577,7 @@ export class TeamRunner extends EventEmitter {
 
               this.emit('agent:approval_denied', {
                 runId: ctx.runId,
+                executionId,
                 approvalId,
                 agentId: agent.id,
                 tool: toolInstance.name,
@@ -527,6 +593,8 @@ export class TeamRunner extends EventEmitter {
           }
 
           this.emit('agent:tool_call', {
+            executionId,
+            parentExecutionId,
             agentId: agent.id,
             tool: toolInstance.name,
             args,
@@ -536,6 +604,7 @@ export class TeamRunner extends EventEmitter {
             const output = await toolInstance.execute(args, {
               ctx,
               depth: depth + 1,
+              parentExecutionId: executionId,
             });
             return {
               role: 'tool',
@@ -548,6 +617,8 @@ export class TeamRunner extends EventEmitter {
             }
             const errMsg = err instanceof Error ? err.message : String(err);
             this.emit('agent:warning', {
+              executionId,
+              parentExecutionId,
               agentId: agent.id,
               reason: `Tool "${toolInstance.name}" failed: ${errMsg}`,
             });
@@ -571,11 +642,15 @@ export class TeamRunner extends EventEmitter {
     conversation,
     toolSchemas,
     ctx,
+    executionId,
+    parentExecutionId,
   }: {
     agent: Agent;
     conversation: ChatMessage[];
     toolSchemas: Array<Record<string, unknown>>;
     ctx: ExecutionContext;
+    executionId: string;
+    parentExecutionId: string | null;
   }): Promise<{ assistantMessage: ChatMessage; reasoning: string }> {
     const reasoningParams = buildReasoningParams(agent.providerType, agent.reasoningMode);
     const response = await agent.llmClient.chat.completions.create(
@@ -591,33 +666,23 @@ export class TeamRunner extends EventEmitter {
     );
 
     // Fallback if a client returns a non-streaming completion object
-    if (response && !Symbol.asyncIterator && typeof (response as any)[Symbol.asyncIterator] !== 'function') {
-      const msg = (response as any).choices?.[0]?.message;
-      if (msg) {
-        if (msg.reasoning_content) {
-          this.emit('agent:reasoning_token', { agentId: agent.id, token: msg.reasoning_content });
-        }
-        if (msg.content) {
-          this.emit('agent:token', { agentId: agent.id, token: msg.content });
-        }
-        return {
-          assistantMessage: {
-            role: 'assistant',
-            content: msg.content ?? null,
-            ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}),
-          },
-          reasoning: msg.reasoning_content || '',
-        };
-      }
-    }
-
     if (response && typeof (response as any)[Symbol.asyncIterator] !== 'function' && (response as any).choices) {
       const msg = (response as any).choices[0]?.message ?? { role: 'assistant', content: null };
       if (msg.reasoning_content) {
-        this.emit('agent:reasoning_token', { agentId: agent.id, token: msg.reasoning_content });
+        this.emit('agent:reasoning_token', {
+          executionId,
+          parentExecutionId,
+          agentId: agent.id,
+          token: msg.reasoning_content,
+        });
       }
       if (msg.content) {
-        this.emit('agent:token', { agentId: agent.id, token: msg.content });
+        this.emit('agent:token', {
+          executionId,
+          parentExecutionId,
+          agentId: agent.id,
+          token: msg.content,
+        });
       }
       return {
         assistantMessage: {
@@ -654,7 +719,12 @@ export class TeamRunner extends EventEmitter {
             const emitText = inlineBuffer.slice(0, inlineBuffer.length - hold);
             if (emitText) {
               content += emitText;
-              this.emit('agent:token', { agentId: agent.id, token: emitText });
+              this.emit('agent:token', {
+                executionId,
+                parentExecutionId,
+                agentId: agent.id,
+                token: emitText,
+              });
             }
             inlineBuffer = inlineBuffer.slice(inlineBuffer.length - hold);
             break;
@@ -662,7 +732,12 @@ export class TeamRunner extends EventEmitter {
             const before = inlineBuffer.slice(0, openIdx);
             if (before) {
               content += before;
-              this.emit('agent:token', { agentId: agent.id, token: before });
+              this.emit('agent:token', {
+                executionId,
+                parentExecutionId,
+                agentId: agent.id,
+                token: before,
+              });
             }
             insideInlineThinkTag = true;
             inlineBuffer = inlineBuffer.slice(openIdx + '<think>'.length);
@@ -674,7 +749,12 @@ export class TeamRunner extends EventEmitter {
             const emitThought = inlineBuffer.slice(0, inlineBuffer.length - hold);
             if (emitThought) {
               reasoning += emitThought;
-              this.emit('agent:reasoning_token', { agentId: agent.id, token: emitThought });
+              this.emit('agent:reasoning_token', {
+                executionId,
+                parentExecutionId,
+                agentId: agent.id,
+                token: emitThought,
+              });
             }
             inlineBuffer = inlineBuffer.slice(inlineBuffer.length - hold);
             break;
@@ -682,7 +762,12 @@ export class TeamRunner extends EventEmitter {
             const thoughtPart = inlineBuffer.slice(0, closeIdx);
             if (thoughtPart) {
               reasoning += thoughtPart;
-              this.emit('agent:reasoning_token', { agentId: agent.id, token: thoughtPart });
+              this.emit('agent:reasoning_token', {
+                executionId,
+                parentExecutionId,
+                agentId: agent.id,
+                token: thoughtPart,
+              });
             }
             insideInlineThinkTag = false;
             inlineBuffer = inlineBuffer.slice(closeIdx + '</think>'.length);
@@ -703,6 +788,8 @@ export class TeamRunner extends EventEmitter {
       if (rToken) {
         reasoning += rToken;
         this.emit('agent:reasoning_token', {
+          executionId,
+          parentExecutionId,
           agentId: agent.id,
           token: rToken,
         });
@@ -807,12 +894,26 @@ export class TeamRunner extends EventEmitter {
         throw new Error(`Coworker "${targetAgent}" not found.`);
       }
 
-      this.emit('agent:ask', { from: this.supervisorId, to: worker.id, task });
+      const childExecutionId = crypto.randomUUID();
+      const parentExecutionId =
+        typeof runtime.parentExecutionId === 'string' ? runtime.parentExecutionId : null;
+      const childDepth = typeof runtime.depth === 'number' ? runtime.depth : currentDepth + 1;
+
+      this.emit('agent:ask', {
+        from: this.supervisorId,
+        to: worker.id,
+        task,
+        parentExecutionId,
+        childExecutionId,
+      });
       this.emit('agent:start', {
+        executionId: childExecutionId,
+        parentExecutionId,
         agentId: worker.id,
         agentName: worker.name,
         mode: 'hierarchical',
         role: 'worker',
+        depth: childDepth,
       });
 
       const subResult = await this._executeAgentStep({
@@ -820,7 +921,9 @@ export class TeamRunner extends EventEmitter {
         messages: [{ role: 'user', content: task }],
         extraTools: [],
         ctx: (runtime.ctx as ExecutionContext) || ctx,
-        depth: typeof runtime.depth === 'number' ? runtime.depth : currentDepth + 1,
+        depth: childDepth,
+        executionId: childExecutionId,
+        parentExecutionId,
       });
 
       const replyText = subResult.text || 'Task completed with no text output.';
@@ -828,6 +931,8 @@ export class TeamRunner extends EventEmitter {
         from: worker.id,
         to: this.supervisorId,
         reply: replyText,
+        parentExecutionId,
+        childExecutionId,
       });
       return replyText;
     };

@@ -1,139 +1,12 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, Trash2 } from 'lucide-react';
-import type {
-  RunDetailRecord,
-  RunEventRecord,
-  RunSummaryRecord,
-  TeamRecord,
-  TimelineItem,
-} from '../types/studio';
+import type { RunDetailRecord, RunSummaryRecord, TeamRecord } from '../types/studio';
+import { eventsLogToTimeline } from '../utils/timelineReducer';
 import { TimelineFeed } from './TimelineFeed';
 
 interface RunHistoryProps {
   teams: TeamRecord[];
   onNotify: (msg: string, isError?: boolean) => void;
-}
-
-export function eventsLogToTimeline(events: RunEventRecord[]): TimelineItem[] {
-  const feed: TimelineItem[] = [];
-
-  const appendToken = (agentId: string, field: 'reasoning' | 'content', token: string) => {
-    const last = feed[feed.length - 1];
-    if (last && last.type === 'agent_turn' && last.agentId === agentId) {
-      last[field] = (last[field] || '') + token;
-      return;
-    }
-    feed.push({
-      id: `${agentId}_${feed.length}`,
-      type: 'agent_turn',
-      agentId,
-      reasoning: field === 'reasoning' ? token : '',
-      content: field === 'content' ? token : '',
-    });
-  };
-
-  for (let i = 0; i < events.length; i++) {
-    const ev = events[i];
-    const d = ev.data || {};
-    switch (ev.event) {
-      case 'agent:start':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'agent_turn',
-          agentId: String(d.agentId || ''),
-          agentName: d.agentName ? String(d.agentName) : undefined,
-          reasoning: '',
-          content: '',
-        });
-        break;
-      case 'agent:reasoning_token':
-        appendToken(String(d.agentId || ''), 'reasoning', String(d.token || ''));
-        break;
-      case 'agent:token':
-        appendToken(String(d.agentId || ''), 'content', String(d.token || ''));
-        break;
-      case 'agent:tool_call':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'tool_call',
-          agentId: String(d.agentId || ''),
-          tool: String(d.tool || ''),
-          args: (d.args as Record<string, unknown>) || {},
-        });
-        break;
-      case 'agent:ask':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'ask',
-          from: String(d.from || ''),
-          to: String(d.to || ''),
-          task: String(d.task || ''),
-        });
-        break;
-      case 'agent:reply':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'reply',
-          from: String(d.from || ''),
-          to: String(d.to || ''),
-          reply: String(d.reply || ''),
-        });
-        break;
-      case 'agent:handoff':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'handoff',
-          from: String(d.from || ''),
-          to: String(d.to || ''),
-          instructions: String(d.instructions || ''),
-          autoForwarded: Boolean(d.autoForwarded),
-        });
-        break;
-      case 'chat:message':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'chat',
-          from: String(d.from || ''),
-          to: String(d.to || ''),
-          content: String(d.content || ''),
-        });
-        break;
-      case 'agent:warning':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'warning',
-          agentId: d.agentId ? String(d.agentId) : undefined,
-          message: String(d.reason || ''),
-        });
-        break;
-      case 'agent:approval_denied':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'approval_denied',
-          agentId: String(d.agentId || ''),
-          tool: String(d.tool || ''),
-          feedback: d.feedback ? String(d.feedback) : null,
-        });
-        break;
-      case 'team:complete':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'final',
-          text: String(d.finalOutput || ''),
-          totalTurns: typeof d.totalTurns === 'number' ? d.totalTurns : undefined,
-        });
-        break;
-      case 'team:error':
-        feed.push({
-          id: `ev_${i}`,
-          type: 'error',
-          message: String(d.message || 'Unknown error'),
-        });
-        break;
-    }
-  }
-
-  return feed;
 }
 
 export function RunHistory({ teams, onNotify }: RunHistoryProps) {
@@ -197,11 +70,11 @@ export function RunHistory({ teams, onNotify }: RunHistoryProps) {
   };
 
   return (
-    <div className="grid h-[calc(100vh-4rem)] grid-cols-1 lg:grid-cols-[380px_1fr]">
+    <div className="grid h-[calc(100vh-3.5rem)] grid-cols-1 lg:grid-cols-[360px_1fr]">
       {/* Left List of Runs */}
       <aside className="flex flex-col border-b border-slate-800/90 bg-[#0E131D] p-5 lg:border-b-0 lg:border-r lg:overflow-y-auto">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="font-display text-sm font-semibold text-white">Run History</h2>
+          <h2 className="font-display text-sm font-semibold text-white">Recorded Runs</h2>
           <button
             type="button"
             onClick={loadRuns}
@@ -310,7 +183,7 @@ export function RunHistory({ teams, onNotify }: RunHistoryProps) {
             </div>
 
             <div className="flex-1 overflow-y-auto px-6 py-5">
-              <div className="mx-auto max-w-4xl">
+              <div className="mx-auto max-w-5xl">
                 {loadingDetail ? (
                   <div className="py-12 text-center text-sm text-slate-500">Loading replay timeline...</div>
                 ) : (

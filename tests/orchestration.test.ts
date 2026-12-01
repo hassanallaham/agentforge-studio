@@ -147,13 +147,28 @@ describe('Multi-Agent TeamRunner Orchestration Suite', () => {
 
       const asks: string[] = [];
       const replies: string[] = [];
+      const starts: Array<{ agentId: string; executionId?: string; parentExecutionId?: string | null }> = [];
+      const completions: string[] = [];
       runner.on('agent:ask', (d) => asks.push(d.to));
       runner.on('agent:reply', (d) => replies.push(d.from));
+      runner.on('agent:start', (d) => starts.push(d));
+      runner.on('agent:complete', (d) => completions.push(d.executionId));
 
       const result = await runner.run('Calculate 12 * 10 and write a tagline');
       assert.match(result, /120 units/);
       assert.deepEqual(asks.sort(), ['copy_worker', 'math_worker']);
       assert.deepEqual(replies.sort(), ['copy_worker', 'math_worker']);
+
+      const supStart = starts.find((s) => s.agentId === 'supervisor');
+      const mathStart = starts.find((s) => s.agentId === 'math_worker');
+      const copyStart = starts.find((s) => s.agentId === 'copy_worker');
+      assert.ok(supStart?.executionId);
+      assert.ok(mathStart?.executionId);
+      assert.ok(copyStart?.executionId);
+      assert.notEqual(mathStart.executionId, copyStart.executionId);
+      assert.equal(mathStart.parentExecutionId, supStart.executionId);
+      assert.equal(copyStart.parentExecutionId, supStart.executionId);
+      assert.equal(completions.length, 3);
     });
   });
 

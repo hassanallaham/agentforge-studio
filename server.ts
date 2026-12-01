@@ -7,6 +7,7 @@ import { initDatabase } from './src/server/db/database.ts';
 import { createApiRouter } from './src/server/routes/api.ts';
 import { seedDefaultWorkspace } from './src/server/services/seedDefaults.ts';
 import { syncToolsWithDatabase } from './src/server/services/toolRegistry.ts';
+import { logger } from './src/server/utils/logger.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,8 +65,10 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AgentForge Studio server running on http://localhost:${PORT}`);
-    console.log(`Loaded ${loadedToolsMap.size} tools:`, Array.from(loadedToolsMap.keys()));
+    logger.info('server', `AgentForge Studio listening on http://localhost:${PORT}`, {
+      mode: isProd ? 'production' : 'development',
+      tools: Array.from(loadedToolsMap.keys()),
+    });
   });
 }
 
@@ -73,7 +76,9 @@ async function startServer() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   startServer().catch((err) => {
-    console.error('Failed to start server:', err);
+    logger.error('server', 'Failed to start server', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     process.exit(1);
   });
 }

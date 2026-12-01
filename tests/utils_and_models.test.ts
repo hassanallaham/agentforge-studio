@@ -4,11 +4,14 @@ import { FakeLLMClient } from '../src/server/llm/FakeLLMClient.ts';
 import { Agent } from '../src/server/models/Agent.ts';
 import {
   createAgentSchema,
+  createProviderModelSchema,
   createProviderSchema,
+  createSessionSchema,
   createTeamSchema,
   formatZodError,
 } from '../src/server/schemas/validation.ts';
 import { decryptSecret, encryptSecret, maskSecret } from '../src/server/utils/crypto.ts';
+import { logger } from '../src/server/utils/logger.ts';
 import { buildReasoningParams } from '../src/server/utils/reasoningConfig.ts';
 import { parseAndValidateToolCall } from '../src/server/utils/toolValidator.ts';
 import { BaseTool } from '../src/tools/BaseTool.js';
@@ -21,11 +24,36 @@ describe('Utilities, Validation & Agent Model Suite', () => {
       assert.deepEqual(buildReasoningParams('qwen_vllm', 'off'), {
         chat_template_kwargs: { enable_thinking: false },
       });
+      assert.deepEqual(buildReasoningParams('lmstudio', 'off'), {
+        chat_template_kwargs: { enable_thinking: false },
+      });
+      assert.deepEqual(buildReasoningParams('llamacpp', 'off'), {
+        chat_template_kwargs: { enable_thinking: false },
+      });
+      assert.deepEqual(buildReasoningParams('ollama', 'off'), {
+        chat_template_kwargs: { enable_thinking: false },
+      });
       assert.deepEqual(buildReasoningParams('openrouter', 'off'), {
         reasoning: { enabled: false },
       });
       assert.deepEqual(buildReasoningParams('openai', 'high'), { reasoning_effort: 'high' });
       assert.deepEqual(buildReasoningParams('fake', 'medium'), { reasoning_effort: 'medium' });
+    });
+  });
+
+  describe('terminal logger', () => {
+    it('formats HTTP and orchestration lifecycle events without throwing', () => {
+      logger.info('test', 'Booting test scope', { count: 1 });
+      logger.warn('test', 'Minor warning');
+      logger.http('GET', '/api/health', 200, 3);
+      logger.runEvent('run-12345678', 'team:started', { teamId: 't1', mode: 'hierarchical' });
+      logger.runEvent('run-12345678', 'agent:start', { agentId: 'pm', executionId: 'exec-12345678', role: 'supervisor' });
+      logger.runEvent('run-12345678', 'agent:ask', { from: 'pm', to: 'math', task: '2+2' });
+      logger.runEvent('run-12345678', 'agent:tool_call', { agentId: 'math', tool: 'calculate_math', args: { expression: '2+2' } });
+      logger.runEvent('run-12345678', 'agent:reply', { from: 'math', to: 'pm', reply: '4' });
+      logger.runEvent('run-12345678', 'agent:complete', { agentId: 'pm', executionId: 'exec-12345678', durationMs: 25 });
+      logger.runEvent('run-12345678', 'team:complete', { totalTurns: 3 });
+      assert.ok(true);
     });
   });
 
@@ -140,14 +168,37 @@ describe('Utilities, Validation & Agent Model Suite', () => {
   });
 
   describe('Zod API Schemas', () => {
-    it('validates provider, agent, and team constraints', () => {
+    it('validates provider, model, agent, team, and session constraints', () => {
       assert.equal(
         createProviderSchema.safeParse({
-          name: 'Sim',
-          provider_type: 'fake',
-          base_url: 'fake://local',
+          name: 'LM Studio',
+          provider_type: 'lmstudio',
+          base_url: 'http://localhost:1234/v1',
         }).success,
         true,
+      );
+
+      assert.equal(
+        createProviderModelSchema.safeParse({
+          model_id: 'qwen2.5-coder-7b',
+          context_length: 32768,
+        }).success,
+        true,
+      );
+
+      assert.equal(
+        createSessionSchema.safeParse({
+          title: 'Sprint Analysis',
+          team_id: 'team_executive_squad',
+        }).success,
+        true,
+      );
+      assert.equal(
+        createSessionSchema.safeParse({
+          title: '',
+          team_id: 'team_executive_squad',
+        }).success,
+        false,
       );
 
       const badProv = createProviderSchema.safeParse({

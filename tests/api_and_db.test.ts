@@ -384,4 +384,138 @@ describe('REST API, SQLite Persistence, SSE & HITL Integration Suite', () => {
       customDb.close();
     }
   });
+
+  it('supports Provider Models CRUD, live LM Studio downloaded model fetching, and Sessions CRUD', async () => {
+    // Spin up a local mock LM Studio server serving /api/v0/models
+    const mockLmServer = http.createServer((req, res) => {
+      if (req.url === '/api/v0/models') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'qwen2.5-coder-7b-instruct',
+                state: 'loaded',
+                max_context_length: 32768,
+              },
+              {
+                id: 'llama-3.2-3b-instruct',
+                state: 'not-loaded',
+                max_context_length: 131072,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockLmServer.listen(0, '127.0.0.1', resolve));
+    const lmPort = (mockLmServer.address() as { port: number }).port;
+
+    try {
+      const lmProv = await fetch(`${baseUrl}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Mock LM Studio',
+          provider_type: 'lmstudio',
+          base_url: `http://127.0.0.1:${lmPort}/v1`,
+        }),
+      }).then((r) => r.json());
+
+      // Fetch downloaded/present models from LM Studio endpoint
+      const fetchRes = await fetch(`${baseUrl}/api/providers/${lmProv.id}/models/fetch`, {
+        method: 'POST',
+      });
+      assert.equal(fetchRes.status, 200);
+      const fetchBody = await fetchRes.json();
+      assert.equal(fetchBody.discovered_count, 2);
+      assert.ok(fetchBody.models.some((m: any) => m.model_id === 'qwen2.5-coder-7b-instruct' && m.state === 'loaded'));
+      assert.ok(fetchBody.models.some((m: any) => m.model_id === 'llama-3.2-3b-instruct' && m.state === 'not-loaded'));
+
+      // Manual Model CRUD (Create, Update, Conflict 409, Delete)
+      const addedModelRes = await fetch(`${baseUrl}/api/providers/${lmProv.id}/models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_id: 'deepseek-r1-distill', display_name: 'DeepSeek R1' }),
+      });
+      assert.equal(addedModelRes.status, 201);
+      const addedModel = await addedModelRes.json();
+
+      const dupModelRes = await fetch(`${baseUrl}/api/providers/${lmProv.id}/models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_id: 'deepseek-r1-distill' }),
+      });
+      assert.equal(dupModelRes.status, 409);
+
+      const updModelRes = await fetch(
+        `${baseUrl}/api/providers/${lmProv.id}/models/${addedModel.id}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ display_name: 'DeepSeek R1 Distill' }),
+        },
+      );
+      assert.equal(updModelRes.status, 200);
+      assert.equal((await updModelRes.json()).display_name, 'DeepSeek R1 Distill');
+
+      assert.equal(
+        (await fetch(`${baseUrl}/api/providers/${lmProv.id}/models/${addedModel.id}`, { method: 'DELETE' })).status,
+        200,
+      );
+
+      // Sessions CRUD & linking SSE runs
+      const sessRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Budget Verification Session',
+          team_id: 'team_executive_squad',
+          description: 'Testing session-linked runs',
+        }),
+      });
+      assert.equal(sessRes.status, 201);
+      const sess = await sessRes.json();
+
+      // Run hierarchical team linked to this session
+      const runSse = await fetch(`${baseUrl}/api/teams/team_executive_squad/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: 'If we buy 18 servers at $1,250 each and get a $2,400 bulk discount, what is the total cost? Also check the weather in Tokyo.',
+          session_id: sess.id,
+        }),
+      });
+      assert.equal(runSse.status, 200);
+      const sseEvents = parseSSEFrames(await runSse.text());
+      assert.ok(sseEvents.some((e) => e.event === 'agent:complete'));
+      assert.ok(sseEvents.some((e) => e.event === 'team:complete'));
+
+      // Verify session detail includes the linked run
+      const sessDetail = await fetch(`${baseUrl}/api/sessions/${sess.id}`).then((r) => r.json());
+      assert.equal(sessDetail.runs.length, 1);
+      assert.equal(sessDetail.runs[0].session_id, sess.id);
+
+      const sessRunsFilter = await fetch(`${baseUrl}/api/runs?sessionId=${sess.id}`).then((r) => r.json());
+      assert.equal(sessRunsFilter.length, 1);
+
+      // Update session
+      const updSess = await fetch(`${baseUrl}/api/sessions/${sess.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Archived Budget Session', status: 'archived' }),
+      }).then((r) => r.json());
+      assert.equal(updSess.status, 'archived');
+      assert.equal(updSess.title, 'Archived Budget Session');
+
+      // Delete session & clean up provider
+      assert.equal((await fetch(`${baseUrl}/api/sessions/${sess.id}`, { method: 'DELETE' })).status, 200);
+      assert.equal((await fetch(`${baseUrl}/api/providers/${lmProv.id}`, { method: 'DELETE' })).status, 200);
+    } finally {
+      await new Promise<void>((resolve) => mockLmServer.close(() => resolve()));
+    }
+  });
 });

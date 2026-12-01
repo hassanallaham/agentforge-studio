@@ -1,6 +1,15 @@
 export type TeamMode = 'sequential' | 'hierarchical' | 'autonomous';
-export type ProviderType = 'fake' | 'openai' | 'openrouter' | 'qwen_vllm' | 'custom';
+export type ProviderType =
+  | 'fake'
+  | 'lmstudio'
+  | 'llamacpp'
+  | 'ollama'
+  | 'openai'
+  | 'openrouter'
+  | 'qwen_vllm'
+  | 'custom';
 export type ReasoningMode = 'default' | 'off' | 'low' | 'medium' | 'high';
+export type SessionStatus = 'active' | 'archived';
 
 export interface ToolInstance {
   name: string;

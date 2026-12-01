@@ -9,6 +9,9 @@ export function buildReasoningParams(
   if (reasoningMode === 'off') {
     switch (providerType) {
       case 'qwen_vllm':
+      case 'lmstudio':
+      case 'llamacpp':
+      case 'ollama':
         return { chat_template_kwargs: { enable_thinking: false } };
       case 'openrouter':
         return { reasoning: { enabled: false } };

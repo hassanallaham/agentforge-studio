@@ -25,6 +25,19 @@ export function initDatabase(dbPath: string = './data/agents.db'): SQLiteDatabas
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS provider_models (
+      id TEXT PRIMARY KEY,
+      provider_id TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      state TEXT DEFAULT 'registered',
+      context_length INTEGER,
+      is_downloaded INTEGER DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(provider_id, model_id),
+      FOREIGN KEY (provider_id) REFERENCES providers(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS tools (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
@@ -80,9 +93,21 @@ export function initDatabase(dbPath: string = './data/agents.db'): SQLiteDatabas
       FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      team_id TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS team_runs (
       id TEXT PRIMARY KEY,
       team_id TEXT NOT NULL,
+      session_id TEXT,
       user_prompt TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'running',
       final_output TEXT,
@@ -90,9 +115,21 @@ export function initDatabase(dbPath: string = './data/agents.db'): SQLiteDatabas
       events_log TEXT DEFAULT '[]',
       started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       completed_at DATETIME,
-      FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+      FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE,
+      FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
     );
   `);
+
+  // Safe migration for pre-existing team_runs tables missing session_id
+  const runCols = db.prepare(`PRAGMA table_info(team_runs)`).all() as Array<{ name: string }>;
+  if (!runCols.some((c) => c.name === 'session_id')) {
+    db.exec(`ALTER TABLE team_runs ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL`);
+  }
 
   return db;
 }

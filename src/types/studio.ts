@@ -1,6 +1,26 @@
 export type TeamMode = 'sequential' | 'hierarchical' | 'autonomous';
-export type ProviderType = 'fake' | 'openai' | 'openrouter' | 'qwen_vllm' | 'custom';
+export type ProviderType =
+  | 'fake'
+  | 'lmstudio'
+  | 'llamacpp'
+  | 'ollama'
+  | 'openai'
+  | 'openrouter'
+  | 'qwen_vllm'
+  | 'custom';
 export type ReasoningMode = 'default' | 'off' | 'low' | 'medium' | 'high';
+export type SessionStatus = 'active' | 'archived';
+
+export interface ProviderModelRecord {
+  id: string;
+  provider_id: string;
+  model_id: string;
+  display_name: string;
+  state: string;
+  context_length: number | null;
+  is_downloaded: boolean;
+  created_at?: string;
+}
 
 export interface ProviderRecord {
   id: string;
@@ -10,6 +30,7 @@ export interface ProviderRecord {
   has_api_key: boolean;
   api_key_masked: string;
   created_at?: string;
+  models: ProviderModelRecord[];
 }
 
 export interface ToolRecord {
@@ -56,6 +77,22 @@ export interface TeamRecord {
   members: TeamMemberRecord[];
 }
 
+export interface SessionRecord {
+  id: string;
+  title: string;
+  team_id: string;
+  team_name?: string;
+  team_mode?: TeamMode;
+  description: string;
+  status: SessionStatus;
+  run_count?: number;
+  last_run_status?: string | null;
+  last_run_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  runs?: RunSummaryRecord[];
+}
+
 export interface PendingApproval {
   runId: string;
   approvalId: string;
@@ -65,11 +102,36 @@ export interface PendingApproval {
   args: Record<string, unknown>;
 }
 
+export interface EmbeddedToolCall {
+  id: string;
+  tool: string;
+  args: Record<string, unknown>;
+}
+
+export interface AgentTurnTimelineItem {
+  id: string;
+  type: 'agent_turn';
+  executionId: string;
+  parentExecutionId?: string | null;
+  depth?: number;
+  role?: string;
+  agentId: string;
+  agentName?: string;
+  assignedTask?: string;
+  reasoning: string;
+  content: string;
+  toolCalls: EmbeddedToolCall[];
+  status: 'streaming' | 'completed';
+  durationMs?: number;
+  hasSpawnedChildren?: boolean;
+  isContinuation?: boolean;
+}
+
 export type TimelineItem =
-  | { id: string; type: 'agent_turn'; agentId: string; agentName?: string; reasoning: string; content: string }
+  | AgentTurnTimelineItem
   | { id: string; type: 'tool_call'; agentId: string; tool: string; args: Record<string, unknown> }
-  | { id: string; type: 'ask'; from: string; to: string; task: string }
-  | { id: string; type: 'reply'; from: string; to: string; reply: string }
+  | { id: string; type: 'ask'; from: string; to: string; task: string; parentExecutionId?: string | null; childExecutionId?: string | null }
+  | { id: string; type: 'reply'; from: string; to: string; reply: string; parentExecutionId?: string | null; childExecutionId?: string | null }
   | { id: string; type: 'handoff'; from: string; to: string; instructions: string; autoForwarded?: boolean }
   | { id: string; type: 'chat'; from: string; to: string; content: string }
   | { id: string; type: 'warning'; agentId?: string; message: string }
@@ -80,6 +142,7 @@ export type TimelineItem =
 export interface RunSummaryRecord {
   id: string;
   team_id: string;
+  session_id?: string | null;
   team_name: string;
   team_mode: TeamMode;
   user_prompt: string;

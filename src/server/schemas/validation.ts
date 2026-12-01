@@ -1,8 +1,18 @@
 import { z } from 'zod';
 
-export const providerTypeSchema = z.enum(['fake', 'openai', 'openrouter', 'qwen_vllm', 'custom']);
+export const providerTypeSchema = z.enum([
+  'fake',
+  'lmstudio',
+  'llamacpp',
+  'ollama',
+  'openai',
+  'openrouter',
+  'qwen_vllm',
+  'custom',
+]);
 export const reasoningModeSchema = z.enum(['default', 'off', 'low', 'medium', 'high']);
 export const teamModeSchema = z.enum(['sequential', 'hierarchical', 'autonomous']);
+export const sessionStatusSchema = z.enum(['active', 'archived']);
 
 function isValidProviderUrl(val: string): boolean {
   if (val === 'fake://local') return true;
@@ -41,11 +51,31 @@ export const updateProviderSchema = z
     message: 'At least one field must be provided for update',
   });
 
+export const createProviderModelSchema = z.object({
+  model_id: z.string().trim().min(1, 'Model ID is required').max(160, 'Model ID too long'),
+  display_name: z.string().trim().max(160).optional(),
+  state: z.string().trim().max(40).optional().default('registered'),
+  context_length: z.number().int().positive().nullable().optional(),
+  is_downloaded: z.boolean().optional().default(true),
+});
+
+export const updateProviderModelSchema = z
+  .object({
+    model_id: z.string().trim().min(1).max(160).optional(),
+    display_name: z.string().trim().min(1).max(160).optional(),
+    state: z.string().trim().max(40).optional(),
+    context_length: z.number().int().positive().nullable().optional(),
+    is_downloaded: z.boolean().optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one field must be provided for update',
+  });
+
 export const createAgentSchema = z.object({
   name: z.string().trim().min(1, 'Agent name is required').max(100),
   description: z.string().trim().min(3, 'Role description is required (at least 3 chars)').max(500),
   provider_id: z.string().trim().min(1, 'Provider is required'),
-  model: z.string().trim().min(1, 'Model ID is required').max(120),
+  model: z.string().trim().min(1, 'Model ID is required').max(160),
   reasoning_mode: reasoningModeSchema.default('default'),
   system_prompt_template: z
     .string()
@@ -61,7 +91,7 @@ export const updateAgentSchema = z
     name: z.string().trim().min(1).max(100).optional(),
     description: z.string().trim().min(3).max(500).optional(),
     provider_id: z.string().trim().min(1).optional(),
-    model: z.string().trim().min(1).max(120).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
     reasoning_mode: reasoningModeSchema.optional(),
     system_prompt_template: z.string().trim().min(1).max(8000).optional(),
     temperature: z.number().min(0).max(2).optional(),
@@ -120,8 +150,27 @@ export const updateTeamSchema = z
     message: 'At least one field must be provided for update',
   });
 
+export const createSessionSchema = z.object({
+  title: z.string().trim().min(1, 'Session title is required').max(120),
+  team_id: z.string().trim().min(1, 'Team is required'),
+  description: z.string().trim().max(500).optional().default(''),
+  status: sessionStatusSchema.optional().default('active'),
+});
+
+export const updateSessionSchema = z
+  .object({
+    title: z.string().trim().min(1).max(120).optional(),
+    team_id: z.string().trim().min(1).optional(),
+    description: z.string().trim().max(500).optional(),
+    status: sessionStatusSchema.optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one field must be provided for update',
+  });
+
 export const runTeamSchema = z.object({
   prompt: z.string().trim().min(1, 'Prompt cannot be empty').max(10000),
+  session_id: z.string().trim().min(1).optional(),
   max_total_turns: z.number().int().min(1).max(100).optional(),
   max_recursion_depth: z.number().int().min(1).max(10).optional(),
 });
