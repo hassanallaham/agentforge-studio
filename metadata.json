@@ -1,0 +1,6 @@
+{
+  "name": "AgentForge Studio",
+  "description": "Multi-agent orchestration studio supporting sequential pipelines, hierarchical supervisor-worker teams, autonomous peer collaboration, custom JS tools, and human-in-the-loop approvals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

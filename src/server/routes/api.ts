@@ -1,0 +1,845 @@
+import crypto from 'node:crypto';
+import express, { type Request, type Response } from 'express';
+import type { SQLiteDatabase } from '../db/database.ts';
+import type { TeamRunner } from '../engine/TeamRunner.ts';
+import {
+  approvalDecisionSchema,
+  createAgentSchema,
+  createProviderSchema,
+  createTeamSchema,
+  formatZodError,
+  runTeamSchema,
+  updateAgentSchema,
+  updateProviderSchema,
+  updateTeamSchema,
+} from '../schemas/validation.ts';
+import { buildTeamRunnerFromDb } from '../services/teamHydrator.ts';
+import { syncToolsWithDatabase } from '../services/toolRegistry.ts';
+import type { LLMClientLike, RunEventRecord, ToolInstance } from '../types.ts';
+import { decryptSecret, encryptSecret, maskSecret } from '../utils/crypto.ts';
+
+function slugify(str: string): string {
+  const base = str
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return base || 'item';
+}
+
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function createApiRouter(
+  db: SQLiteDatabase,
+  loadedToolsMap: Map<string, ToolInstance>,
+  options?: {
+    toolsDir?: string;
+    clientOverride?: LLMClientLike;
+    approvalTimeoutMs?: number;
+  },
+) {
+  const router = express.Router();
+  const activeRunners = new Map<string, TeamRunner>();
+
+  // Health Check
+  router.get('/health', (_req: Request, res: Response) => {
+    const toolsCount = (db.prepare('SELECT COUNT(*) as c FROM tools WHERE is_active = 1').get() as { c: number }).c;
+    const providersCount = (db.prepare('SELECT COUNT(*) as c FROM providers').get() as { c: number }).c;
+    const agentsCount = (db.prepare('SELECT COUNT(*) as c FROM agents').get() as { c: number }).c;
+    const teamsCount = (db.prepare('SELECT COUNT(*) as c FROM teams').get() as { c: number }).c;
+    res.json({
+      status: 'ok',
+      toolsCount,
+      providersCount,
+      agentsCount,
+      teamsCount,
+    });
+  });
+
+  // ===========================================================================
+  // TOOLS ROUTES
+  // ===========================================================================
+  router.get('/tools', (_req: Request, res: Response) => {
+    const rows = db
+      .prepare('SELECT * FROM tools WHERE is_active = 1 ORDER BY name ASC')
+      .all() as Array<Record<string, any>>;
+
+    const formatted = rows.map((row) => ({
+      ...row,
+      requires_approval: Boolean(row.requires_approval),
+      parameters_schema: safeParseJson(row.parameters_schema, {}),
+    }));
+    res.json(formatted);
+  });
+
+  router.get('/tools/:toolId', (req: Request, res: Response) => {
+    const row = db
+      .prepare('SELECT * FROM tools WHERE id = ? AND is_active = 1')
+      .get(req.params.toolId) as Record<string, any> | undefined;
+
+    if (!row) {
+      return res.status(404).json({ error: 'Tool not found.' });
+    }
+    res.json({
+      ...row,
+      requires_approval: Boolean(row.requires_approval),
+      parameters_schema: safeParseJson(row.parameters_schema, {}),
+    });
+  });
+
+  router.post('/tools/sync', async (_req: Request, res: Response) => {
+    if (!options?.toolsDir) {
+      return res.status(400).json({ error: 'toolsDir is not configured.' });
+    }
+    const updatedMap = await syncToolsWithDatabase(db, options.toolsDir);
+    loadedToolsMap.clear();
+    for (const [k, v] of updatedMap.entries()) {
+      loadedToolsMap.set(k, v);
+    }
+    res.json({ synced: loadedToolsMap.size, toolIds: Array.from(loadedToolsMap.keys()) });
+  });
+
+  // ===========================================================================
+  // PROVIDERS ROUTES
+  // ===========================================================================
+  router.get('/providers', (_req: Request, res: Response) => {
+    const rows = db
+      .prepare('SELECT id, name, provider_type, base_url, api_key_encrypted, created_at FROM providers ORDER BY created_at DESC')
+      .all() as Array<{
+      id: string;
+      name: string;
+      provider_type: string;
+      base_url: string;
+      api_key_encrypted: string | null;
+      created_at: string;
+    }>;
+
+    res.json(
+      rows.map((r) => {
+        const plain = decryptSecret(r.api_key_encrypted);
+        return {
+          id: r.id,
+          name: r.name,
+          provider_type: r.provider_type,
+          base_url: r.base_url,
+          has_api_key: Boolean(r.api_key_encrypted),
+          api_key_masked: plain ? maskSecret(plain) : '',
+          created_at: r.created_at,
+        };
+      }),
+    );
+  });
+
+  router.get('/providers/:providerId', (req: Request, res: Response) => {
+    const row = db
+      .prepare('SELECT id, name, provider_type, base_url, api_key_encrypted, created_at FROM providers WHERE id = ?')
+      .get(req.params.providerId) as
+      | {
+          id: string;
+          name: string;
+          provider_type: string;
+          base_url: string;
+          api_key_encrypted: string | null;
+          created_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return res.status(404).json({ error: 'Provider not found.' });
+    }
+    const plain = decryptSecret(row.api_key_encrypted);
+    res.json({
+      id: row.id,
+      name: row.name,
+      provider_type: row.provider_type,
+      base_url: row.base_url,
+      has_api_key: Boolean(row.api_key_encrypted),
+      api_key_masked: plain ? maskSecret(plain) : '',
+      created_at: row.created_at,
+    });
+  });
+
+  router.post('/providers', (req: Request, res: Response) => {
+    const parsed = createProviderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const { name, provider_type, base_url, api_key } = parsed.data;
+    const id = `prov_${slugify(name)}_${crypto.randomBytes(2).toString('hex')}`;
+    const encryptedKey = api_key ? encryptSecret(api_key) : '';
+
+    db.prepare(
+      `INSERT INTO providers (id, name, provider_type, base_url, api_key_encrypted)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(id, name, provider_type, base_url, encryptedKey);
+
+    res.status(201).json({
+      id,
+      name,
+      provider_type,
+      base_url,
+      has_api_key: Boolean(encryptedKey),
+      api_key_masked: api_key ? maskSecret(api_key) : '',
+    });
+  });
+
+  const handleUpdateProvider = (req: Request, res: Response) => {
+    const existing = db
+      .prepare('SELECT * FROM providers WHERE id = ?')
+      .get(req.params.providerId) as Record<string, any> | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Provider not found.' });
+    }
+
+    const parsed = updateProviderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const data = parsed.data;
+    const nextName = data.name ?? existing.name;
+    const nextType = data.provider_type ?? existing.provider_type;
+    const nextBaseUrl = data.base_url ?? existing.base_url;
+    const nextEncryptedKey =
+      data.api_key !== undefined
+        ? data.api_key
+          ? encryptSecret(data.api_key)
+          : ''
+        : existing.api_key_encrypted;
+
+    db.prepare(
+      `UPDATE providers SET name = ?, provider_type = ?, base_url = ?, api_key_encrypted = ? WHERE id = ?`,
+    ).run(nextName, nextType, nextBaseUrl, nextEncryptedKey, req.params.providerId);
+
+    const plain = decryptSecret(nextEncryptedKey);
+    res.json({
+      id: req.params.providerId,
+      name: nextName,
+      provider_type: nextType,
+      base_url: nextBaseUrl,
+      has_api_key: Boolean(nextEncryptedKey),
+      api_key_masked: plain ? maskSecret(plain) : '',
+    });
+  };
+
+  router.put('/providers/:providerId', handleUpdateProvider);
+  router.patch('/providers/:providerId', handleUpdateProvider);
+
+  router.delete('/providers/:providerId', (req: Request, res: Response) => {
+    const existing = db
+      .prepare('SELECT id FROM providers WHERE id = ?')
+      .get(req.params.providerId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Provider not found.' });
+    }
+
+    const referencingAgents = db
+      .prepare('SELECT COUNT(*) as cnt FROM agents WHERE provider_id = ?')
+      .get(req.params.providerId) as { cnt: number };
+
+    if (referencingAgents.cnt > 0) {
+      return res.status(409).json({
+        error: `Cannot delete provider: ${referencingAgents.cnt} agent(s) still depend on it.`,
+      });
+    }
+
+    db.prepare('DELETE FROM providers WHERE id = ?').run(req.params.providerId);
+    res.json({ deleted: true, id: req.params.providerId });
+  });
+
+  // ===========================================================================
+  // AGENTS ROUTES
+  // ===========================================================================
+  const hydrateAgentResponse = (agentRow: Record<string, any>) => {
+    const toolRows = db
+      .prepare(
+        `SELECT t.id, t.name, t.display_name, t.requires_approval
+         FROM agent_tools at
+         JOIN tools t ON t.id = at.tool_id
+         WHERE at.agent_id = ? AND t.is_active = 1`,
+      )
+      .all(agentRow.id) as Array<{ id: string; name: string; display_name: string; requires_approval: number }>;
+
+    return {
+      ...agentRow,
+      tool_ids: toolRows.map((t) => t.id),
+      tools: toolRows.map((t) => ({
+        ...t,
+        requires_approval: Boolean(t.requires_approval),
+      })),
+    };
+  };
+
+  router.get('/agents', (_req: Request, res: Response) => {
+    const rows = db
+      .prepare(
+        `SELECT a.*, p.name as provider_name, p.provider_type
+         FROM agents a
+         JOIN providers p ON p.id = a.provider_id
+         ORDER BY a.created_at DESC`,
+      )
+      .all() as Array<Record<string, any>>;
+
+    res.json(rows.map(hydrateAgentResponse));
+  });
+
+  router.get('/agents/:agentId', (req: Request, res: Response) => {
+    const row = db
+      .prepare(
+        `SELECT a.*, p.name as provider_name, p.provider_type
+         FROM agents a
+         JOIN providers p ON p.id = a.provider_id
+         WHERE a.id = ?`,
+      )
+      .get(req.params.agentId) as Record<string, any> | undefined;
+
+    if (!row) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+    res.json(hydrateAgentResponse(row));
+  });
+
+  router.post('/agents', (req: Request, res: Response) => {
+    const parsed = createAgentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const {
+      name,
+      description,
+      provider_id,
+      model,
+      reasoning_mode,
+      system_prompt_template,
+      temperature,
+      tool_ids,
+    } = parsed.data;
+
+    const providerExists = db.prepare('SELECT id FROM providers WHERE id = ?').get(provider_id);
+    if (!providerExists) {
+      return res.status(404).json({ error: `Provider "${provider_id}" not found.` });
+    }
+
+    for (const toolId of tool_ids) {
+      const toolExists = db.prepare('SELECT id FROM tools WHERE id = ? AND is_active = 1').get(toolId);
+      if (!toolExists) {
+        return res.status(400).json({ error: `Tool "${toolId}" does not exist or is inactive.` });
+      }
+    }
+
+    const id = `${slugify(name)}_${crypto.randomBytes(2).toString('hex')}`;
+
+    const insertTx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO agents (id, name, description, provider_id, model, reasoning_mode, system_prompt_template, temperature)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, name, description, provider_id, model, reasoning_mode, system_prompt_template, temperature);
+
+      const linkTool = db.prepare('INSERT INTO agent_tools (agent_id, tool_id) VALUES (?, ?)');
+      for (const toolId of tool_ids) {
+        linkTool.run(id, toolId);
+      }
+    });
+
+    insertTx();
+    const created = db
+      .prepare(
+        `SELECT a.*, p.name as provider_name, p.provider_type
+         FROM agents a JOIN providers p ON p.id = a.provider_id WHERE a.id = ?`,
+      )
+      .get(id) as Record<string, any>;
+
+    res.status(201).json(hydrateAgentResponse(created));
+  });
+
+  const handleUpdateAgent = (req: Request, res: Response) => {
+    const existing = db
+      .prepare('SELECT * FROM agents WHERE id = ?')
+      .get(req.params.agentId) as Record<string, any> | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+
+    const parsed = updateAgentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const data = parsed.data;
+    if (data.provider_id) {
+      const prov = db.prepare('SELECT id FROM providers WHERE id = ?').get(data.provider_id);
+      if (!prov) {
+        return res.status(404).json({ error: `Provider "${data.provider_id}" not found.` });
+      }
+    }
+
+    if (data.tool_ids) {
+      for (const toolId of data.tool_ids) {
+        const toolExists = db.prepare('SELECT id FROM tools WHERE id = ? AND is_active = 1').get(toolId);
+        if (!toolExists) {
+          return res.status(400).json({ error: `Tool "${toolId}" does not exist or is inactive.` });
+        }
+      }
+    }
+
+    const updateTx = db.transaction(() => {
+      db.prepare(
+        `UPDATE agents
+         SET name = ?, description = ?, provider_id = ?, model = ?, reasoning_mode = ?, system_prompt_template = ?, temperature = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+      ).run(
+        data.name ?? existing.name,
+        data.description ?? existing.description,
+        data.provider_id ?? existing.provider_id,
+        data.model ?? existing.model,
+        data.reasoning_mode ?? existing.reasoning_mode,
+        data.system_prompt_template ?? existing.system_prompt_template,
+        data.temperature ?? existing.temperature,
+        req.params.agentId,
+      );
+
+      if (data.tool_ids) {
+        db.prepare('DELETE FROM agent_tools WHERE agent_id = ?').run(req.params.agentId);
+        const linkTool = db.prepare('INSERT INTO agent_tools (agent_id, tool_id) VALUES (?, ?)');
+        for (const toolId of data.tool_ids) {
+          linkTool.run(req.params.agentId, toolId);
+        }
+      }
+    });
+
+    updateTx();
+    const updated = db
+      .prepare(
+        `SELECT a.*, p.name as provider_name, p.provider_type
+         FROM agents a JOIN providers p ON p.id = a.provider_id WHERE a.id = ?`,
+      )
+      .get(req.params.agentId) as Record<string, any>;
+
+    res.json(hydrateAgentResponse(updated));
+  };
+
+  router.put('/agents/:agentId', handleUpdateAgent);
+  router.patch('/agents/:agentId', handleUpdateAgent);
+
+  router.delete('/agents/:agentId', (req: Request, res: Response) => {
+    const existing = db.prepare('SELECT id FROM agents WHERE id = ?').get(req.params.agentId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+    db.prepare('DELETE FROM agents WHERE id = ?').run(req.params.agentId);
+    res.json({ deleted: true, id: req.params.agentId });
+  });
+
+  // ===========================================================================
+  // TEAMS ROUTES
+  // ===========================================================================
+  const hydrateTeamResponse = (teamRow: Record<string, any>) => {
+    const members = db
+      .prepare(
+        `SELECT tm.agent_id, tm.step_order, tm.is_supervisor, a.name as agent_name, a.description as agent_description, a.model
+         FROM team_members tm
+         JOIN agents a ON a.id = tm.agent_id
+         WHERE tm.team_id = ?
+         ORDER BY tm.step_order ASC`,
+      )
+      .all(teamRow.id) as Array<Record<string, any>>;
+
+    return {
+      ...teamRow,
+      members: members.map((m) => ({
+        ...m,
+        is_supervisor: Boolean(m.is_supervisor),
+      })),
+    };
+  };
+
+  router.get('/teams', (_req: Request, res: Response) => {
+    const rows = db
+      .prepare('SELECT * FROM teams ORDER BY created_at DESC')
+      .all() as Array<Record<string, any>>;
+    res.json(rows.map(hydrateTeamResponse));
+  });
+
+  router.get('/teams/:teamId', (req: Request, res: Response) => {
+    const row = db
+      .prepare('SELECT * FROM teams WHERE id = ?')
+      .get(req.params.teamId) as Record<string, any> | undefined;
+    if (!row) {
+      return res.status(404).json({ error: 'Team not found.' });
+    }
+    res.json(hydrateTeamResponse(row));
+  });
+
+  router.post('/teams', (req: Request, res: Response) => {
+    const parsed = createTeamSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const { name, description, mode, max_total_turns, max_recursion_depth, members } = parsed.data;
+
+    for (const member of members) {
+      const exists = db.prepare('SELECT id FROM agents WHERE id = ?').get(member.agent_id);
+      if (!exists) {
+        return res.status(400).json({ error: `Agent "${member.agent_id}" does not exist.` });
+      }
+    }
+
+    const id = `team_${slugify(name)}_${crypto.randomBytes(2).toString('hex')}`;
+
+    const insertTeamTx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO teams (id, name, description, mode, max_total_turns, max_recursion_depth)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(id, name, description, mode, max_total_turns, max_recursion_depth);
+
+      const addMember = db.prepare(
+        `INSERT INTO team_members (team_id, agent_id, step_order, is_supervisor)
+         VALUES (?, ?, ?, ?)`,
+      );
+
+      members.forEach((m, index) => {
+        addMember.run(id, m.agent_id, m.step_order ?? index, m.is_supervisor ? 1 : 0);
+      });
+    });
+
+    insertTeamTx();
+    const created = db.prepare('SELECT * FROM teams WHERE id = ?').get(id) as Record<string, any>;
+    res.status(201).json(hydrateTeamResponse(created));
+  });
+
+  const handleUpdateTeam = (req: Request, res: Response) => {
+    const existing = db
+      .prepare('SELECT * FROM teams WHERE id = ?')
+      .get(req.params.teamId) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Team not found.' });
+    }
+
+    const parsed = updateTeamSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const data = parsed.data;
+    const nextMode = data.mode ?? existing.mode;
+
+    if (data.members) {
+      const ids = data.members.map((m) => m.agent_id);
+      if (new Set(ids).size !== ids.length) {
+        return res.status(400).json({ error: 'Team cannot contain duplicate agents.' });
+      }
+      for (const m of data.members) {
+        const exists = db.prepare('SELECT id FROM agents WHERE id = ?').get(m.agent_id);
+        if (!exists) {
+          return res.status(400).json({ error: `Agent "${m.agent_id}" does not exist.` });
+        }
+      }
+      if (nextMode === 'hierarchical' && data.members.filter((m) => m.is_supervisor).length !== 1) {
+        return res.status(400).json({
+          error: 'Hierarchical teams must have exactly one supervisor agent.',
+        });
+      }
+    } else if (nextMode === 'hierarchical') {
+      const supCount = (
+        db
+          .prepare('SELECT COUNT(*) as c FROM team_members WHERE team_id = ? AND is_supervisor = 1')
+          .get(req.params.teamId) as { c: number }
+      ).c;
+      if (supCount !== 1) {
+        return res.status(400).json({
+          error: 'Hierarchical teams must have exactly one supervisor agent.',
+        });
+      }
+    }
+
+    const updateTx = db.transaction(() => {
+      db.prepare(
+        `UPDATE teams
+         SET name = ?, description = ?, mode = ?, max_total_turns = ?, max_recursion_depth = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+      ).run(
+        data.name ?? existing.name,
+        data.description ?? existing.description,
+        nextMode,
+        data.max_total_turns ?? existing.max_total_turns,
+        data.max_recursion_depth ?? existing.max_recursion_depth,
+        req.params.teamId,
+      );
+
+      if (data.members) {
+        db.prepare('DELETE FROM team_members WHERE team_id = ?').run(req.params.teamId);
+        const addMember = db.prepare(
+          `INSERT INTO team_members (team_id, agent_id, step_order, is_supervisor)
+           VALUES (?, ?, ?, ?)`,
+        );
+        data.members.forEach((m, index) => {
+          addMember.run(req.params.teamId, m.agent_id, m.step_order ?? index, m.is_supervisor ? 1 : 0);
+        });
+      }
+    });
+
+    updateTx();
+    const updated = db.prepare('SELECT * FROM teams WHERE id = ?').get(req.params.teamId) as Record<string, any>;
+    res.json(hydrateTeamResponse(updated));
+  };
+
+  router.put('/teams/:teamId', handleUpdateTeam);
+  router.patch('/teams/:teamId', handleUpdateTeam);
+
+  router.delete('/teams/:teamId', (req: Request, res: Response) => {
+    const existing = db.prepare('SELECT id FROM teams WHERE id = ?').get(req.params.teamId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Team not found.' });
+    }
+    db.prepare('DELETE FROM teams WHERE id = ?').run(req.params.teamId);
+    res.json({ deleted: true, id: req.params.teamId });
+  });
+
+  // ===========================================================================
+  // TEAM EXECUTION (SSE) + HITL APPROVALS + CANCELLATION
+  // ===========================================================================
+  router.post('/teams/:teamId/run', async (req: Request, res: Response) => {
+    const teamId = String(req.params.teamId);
+    const parsed = runTeamSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const { prompt, max_total_turns, max_recursion_depth } = parsed.data;
+
+    let built: ReturnType<typeof buildTeamRunnerFromDb>;
+    try {
+      built = buildTeamRunnerFromDb(db, teamId, loadedToolsMap, {
+        clientOverride: options?.clientOverride,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(404).json({ error: msg });
+    }
+
+    const { runner, runOptions } = built;
+    const effectiveOptions = {
+      ...runOptions,
+      ...(max_total_turns !== undefined ? { maxTotalTurns: max_total_turns } : {}),
+      ...(max_recursion_depth !== undefined ? { maxRecursionDepth: max_recursion_depth } : {}),
+      ...(options?.approvalTimeoutMs !== undefined
+        ? { approvalTimeoutMs: options.approvalTimeoutMs }
+        : {}),
+    };
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': ping\n\n');
+    }, 15000);
+
+    let currentRunId: string | null = null;
+    const eventsLog: RunEventRecord[] = [];
+    let cancelledByClient = false;
+
+    const recordEvent = (event: string, data: Record<string, unknown>) => {
+      // Compact streamed token events in events_log for crisp run replay
+      if (event === 'agent:token' || event === 'agent:reasoning_token') {
+        const last = eventsLog.at(-1);
+        if (last && last.event === event && last.data.agentId === data.agentId) {
+          last.data.token = String(last.data.token || '') + String(data.token || '');
+          return;
+        }
+      }
+      eventsLog.push({ event, timestamp: Date.now(), data });
+    };
+
+    runner.on('team:started', ({ runId, mode }) => {
+      currentRunId = runId;
+      activeRunners.set(runId, runner);
+      db.prepare(
+        'INSERT INTO team_runs (id, team_id, user_prompt, status) VALUES (?, ?, ?, ?)',
+      ).run(runId, teamId, prompt, 'running');
+      const payload = { runId, teamId, mode };
+      recordEvent('team:started', payload);
+      sendEvent('team:started', payload);
+    });
+
+    const streamEvents = [
+      'agent:start',
+      'agent:reasoning_token',
+      'agent:token',
+      'agent:tool_call',
+      'agent:ask',
+      'agent:reply',
+      'agent:warning',
+      'agent:approval_required',
+      'agent:approval_denied',
+      'agent:handoff',
+      'chat:message',
+      'team:complete',
+    ];
+
+    for (const ev of streamEvents) {
+      runner.on(ev, (payload: Record<string, unknown>) => {
+        recordEvent(ev, payload);
+        sendEvent(ev, payload);
+      });
+    }
+
+    res.on('close', () => {
+      clearInterval(heartbeat);
+      if (!res.writableEnded && currentRunId && activeRunners.has(currentRunId)) {
+        cancelledByClient = true;
+        runner.activeContext?.abortController.abort();
+        activeRunners.delete(currentRunId);
+      }
+    });
+
+    try {
+      const finalOutput = await runner.run(prompt, effectiveOptions);
+      if (currentRunId) {
+        const turnsUsed =
+          (eventsLog.find((e) => e.event === 'team:complete')?.data.totalTurns as number) ?? 0;
+        db.prepare(
+          `UPDATE team_runs
+           SET status = 'completed', final_output = ?, total_turns_used = ?, events_log = ?, completed_at = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+        ).run(finalOutput, turnsUsed, JSON.stringify(eventsLog), currentRunId);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAborted = cancelledByClient || msg.toLowerCase().includes('abort');
+      const status = isAborted ? 'cancelled' : 'failed';
+      recordEvent('team:error', { message: msg });
+      sendEvent('team:error', { message: msg });
+      if (currentRunId) {
+        db.prepare(
+          `UPDATE team_runs
+           SET status = ?, final_output = ?, events_log = ?, completed_at = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+        ).run(status, msg, JSON.stringify(eventsLog), currentRunId);
+      }
+    } finally {
+      clearInterval(heartbeat);
+      if (currentRunId) activeRunners.delete(currentRunId);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  const handleApprovalDecision = (req: Request, res: Response) => {
+    const runId = String(req.params.runId);
+    const parsed = approvalDecisionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const approvalId = req.params.approvalId ? String(req.params.approvalId) : parsed.data.approvalId;
+    if (!approvalId) {
+      return res.status(400).json({ error: 'approvalId is required.' });
+    }
+
+    const runner = activeRunners.get(runId);
+    if (!runner?.activeContext) {
+      return res.status(404).json({ error: 'Active run not found or already finished.' });
+    }
+
+    const resolved = runner.activeContext.resolveApproval(approvalId, {
+      approved: parsed.data.approved,
+      feedback: parsed.data.feedback,
+    });
+
+    if (!resolved) {
+      return res.status(404).json({ error: 'Approval request not found or expired.' });
+    }
+
+    res.json({ status: 'resolved', approved: parsed.data.approved, approvalId });
+  };
+
+  router.post('/runs/:runId/approvals/:approvalId', handleApprovalDecision);
+  router.post('/runs/:runId/approve', handleApprovalDecision);
+
+  router.post('/runs/:runId/cancel', (req: Request, res: Response) => {
+    const runId = String(req.params.runId);
+    const runner = activeRunners.get(runId);
+    if (!runner?.activeContext) {
+      return res.status(404).json({ error: 'Run not active.' });
+    }
+
+    runner.activeContext.abortController.abort();
+    activeRunners.delete(runId);
+    db.prepare(
+      `UPDATE team_runs SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    ).run(runId);
+    res.json({ status: 'cancelled', runId });
+  });
+
+  // ===========================================================================
+  // RUN HISTORY & REPLAY ROUTES
+  // ===========================================================================
+  router.get('/runs', (req: Request, res: Response) => {
+    const teamId = typeof req.query.teamId === 'string' ? req.query.teamId : null;
+    const query = teamId
+      ? `SELECT r.id, r.team_id, t.name as team_name, t.mode as team_mode, r.user_prompt, r.status, r.final_output, r.total_turns_used, r.started_at, r.completed_at
+         FROM team_runs r
+         JOIN teams t ON t.id = r.team_id
+         WHERE r.team_id = ?
+         ORDER BY r.started_at DESC
+         LIMIT 50`
+      : `SELECT r.id, r.team_id, t.name as team_name, t.mode as team_mode, r.user_prompt, r.status, r.final_output, r.total_turns_used, r.started_at, r.completed_at
+         FROM team_runs r
+         JOIN teams t ON t.id = r.team_id
+         ORDER BY r.started_at DESC
+         LIMIT 50`;
+
+    const rows = teamId ? db.prepare(query).all(teamId) : db.prepare(query).all();
+    res.json(rows);
+  });
+
+  router.get('/runs/:runId', (req: Request, res: Response) => {
+    const row = db
+      .prepare(
+        `SELECT r.*, t.name as team_name, t.mode as team_mode
+         FROM team_runs r
+         JOIN teams t ON t.id = r.team_id
+         WHERE r.id = ?`,
+      )
+      .get(req.params.runId) as Record<string, any> | undefined;
+
+    if (!row) {
+      return res.status(404).json({ error: 'Run not found.' });
+    }
+
+    res.json({
+      ...row,
+      events_log: safeParseJson<RunEventRecord[]>(row.events_log, []),
+    });
+  });
+
+  router.delete('/runs/:runId', (req: Request, res: Response) => {
+    const existing = db.prepare('SELECT id FROM team_runs WHERE id = ?').get(req.params.runId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Run not found.' });
+    }
+    db.prepare('DELETE FROM team_runs WHERE id = ?').run(req.params.runId);
+    res.json({ deleted: true, id: req.params.runId });
+  });
+
+  return router;
+}
