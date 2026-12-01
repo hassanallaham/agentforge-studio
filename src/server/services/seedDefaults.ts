@@ -96,6 +96,180 @@ function seedDefaultSession(db: SQLiteDatabase): void {
   ).run();
 }
 
+function seedDefaultSkillsAndMemories(db: SQLiteDatabase): void {
+  const alreadySeeded = db
+    .prepare(`SELECT value FROM workspace_meta WHERE key = 'seeded_skills_and_memories_v1'`)
+    .get() as { value: string } | undefined;
+
+  if (alreadySeeded) {
+    return;
+  }
+
+  const insertSkill = db.prepare(
+    `INSERT OR IGNORE INTO skills (id, name, display_name, description, instructions, recommended_tools, trigger_keywords, is_active)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+  );
+
+  insertSkill.run(
+    'skill_testing_qa',
+    'testing_qa',
+    'Software Testing & QA Verification',
+    'Designs structured test matrices, boundary & negative assertions, regression checks, and passes verified test evidence.',
+    [
+      '## Objective',
+      'Ensure any feature, API route, tool, or calculation is thoroughly verified with deterministic, repeatable test cases before reporting completion.',
+      '',
+      '## Standard Operating Procedure',
+      '1. **Identify Test Surface**: List happy paths, invalid/boundary inputs, error HTTP status codes (400/404), and concurrency or state-transition risks.',
+      '2. **Arrange-Act-Assert**: Keep every test isolated (e.g., `:memory:` SQLite or temp fixtures) with explicit preconditions and deterministic assertions.',
+      '3. **Negative & Schema Checks**: Verify Zod validation rejects missing/malformed inputs and SQL constraints prevent orphan records.',
+      '4. **Verification Evidence**: Use `calculate_math` for expected numeric baselines or `execute_bash` (e.g., `npm test`) when authorized, and report exact pass/fail counts.',
+    ].join('\n'),
+    JSON.stringify(['tool_calculate_math', 'tool_execute_bash', 'tool_manage_notes']),
+    JSON.stringify(['test', 'testing', 'qa', 'assert', 'verify', 'coverage', 'regression', 'unit test']),
+  );
+
+  insertSkill.run(
+    'skill_incident_triage',
+    'incident_triage',
+    'Systems & Incident Triage',
+    'Structured root-cause inspection, safe read-only host diagnostics, and blast-radius assessment before remediation.',
+    [
+      '## Objective',
+      'Diagnose operational incidents without mutating production state prematurely.',
+      '',
+      '## Checklist',
+      '1. Gather read-only system facts (`df -h`, logs, status checks) and verify human approval when running shell tools.',
+      '2. Separate confirmed symptoms from hypotheses.',
+      '3. Record confirmed findings via `manage_notes` or `manage_memory` for future triage sessions.',
+    ].join('\n'),
+    JSON.stringify(['tool_execute_bash', 'tool_manage_notes']),
+    JSON.stringify(['incident', 'debug', 'disk', 'latency', 'outage', 'logs', 'triage']),
+  );
+
+  insertSkill.run(
+    'skill_cost_modeling',
+    'cost_modeling',
+    'Quantitative Cost & Capacity Modeling',
+    'Breaks infrastructure budgets into unit pricing, volume discounts, and verified arithmetic totals.',
+    [
+      '## Objective',
+      'Provide zero-guesswork financial and capacity calculations.',
+      '',
+      '## Checklist',
+      '1. Separate unit price, quantity, discounts, and tax/overhead clearly.',
+      '2. Always execute exact arithmetic through `calculate_math` rather than mental math.',
+      '3. Present intermediate subtotals alongside final totals.',
+    ].join('\n'),
+    JSON.stringify(['tool_calculate_math']),
+    JSON.stringify(['cost', 'budget', 'price', 'discount', 'calculate', 'server', 'total']),
+  );
+
+  insertSkill.run(
+    'skill_executive_briefing',
+    'executive_briefing',
+    'Executive Synthesis & Briefing',
+    'Distills multi-worker findings into concise executive summaries highlighting verified metrics, conditions, and next steps.',
+    [
+      '## Objective',
+      'Transform raw specialist outputs into a crisp, decision-ready executive brief.',
+      '',
+      '## Format',
+      '1. **Key Findings**: Bullet verified figures and environmental facts.',
+      '2. **Risks / Blockers**: Surface any denied approvals or warnings explicitly.',
+      '3. **Recommended Next Actions**: Provide 1-3 concrete, prioritized steps.',
+    ].join('\n'),
+    JSON.stringify(['tool_manage_notes']),
+    JSON.stringify(['brief', 'summary', 'executive', 'report', 'synthesize']),
+  );
+
+  const linkSkill = db.prepare(
+    `INSERT OR IGNORE INTO agent_skills (agent_id, skill_id, is_enabled) VALUES (?, ?, 1)`,
+  );
+
+  const agentExists = (id: string) =>
+    Boolean(db.prepare('SELECT id FROM agents WHERE id = ?').get(id));
+
+  if (agentExists('project_manager')) {
+    linkSkill.run('project_manager', 'skill_executive_briefing');
+    linkSkill.run('project_manager', 'skill_testing_qa');
+  }
+  if (agentExists('math_analyst')) {
+    linkSkill.run('math_analyst', 'skill_cost_modeling');
+    linkSkill.run('math_analyst', 'skill_testing_qa');
+  }
+  if (agentExists('ops_engineer')) {
+    linkSkill.run('ops_engineer', 'skill_testing_qa');
+    linkSkill.run('ops_engineer', 'skill_incident_triage');
+  }
+  if (agentExists('field_researcher')) {
+    linkSkill.run('field_researcher', 'skill_executive_briefing');
+  }
+
+  const existingMemCount = (
+    db.prepare('SELECT COUNT(*) as cnt FROM agent_memories').get() as { cnt: number }
+  ).cnt;
+
+  if (existingMemCount === 0) {
+    const insertMem = db.prepare(
+      `INSERT OR IGNORE INTO agent_memories (id, agent_id, scope, scope_id, memory_type, content, importance)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertFts = db.prepare(
+      `INSERT INTO agent_memories_fts (memory_id, content) VALUES (?, ?)`,
+    );
+
+    const starterMemories = [
+      {
+        id: 'mem_seed_pm_brief',
+        agent_id: 'project_manager',
+        scope: 'global',
+        scope_id: null,
+        memory_type: 'preference',
+        content: 'Executive briefings must cite verified worker numbers, weather context, and clear next actions.',
+        importance: 4,
+      },
+      {
+        id: 'mem_seed_math_subtotal',
+        agent_id: 'math_analyst',
+        scope: 'global',
+        scope_id: null,
+        memory_type: 'lesson',
+        content: 'Always show gross subtotal before applying bulk discounts and verify final arithmetic with calculate_math.',
+        importance: 5,
+      },
+      {
+        id: 'mem_seed_ops_readonly',
+        agent_id: 'ops_engineer',
+        scope: 'global',
+        scope_id: null,
+        memory_type: 'preference',
+        content: 'Prefer read-only inspection commands (df -h, ls -la) and abide strictly by operator approval feedback.',
+        importance: 4,
+      },
+    ];
+
+    for (const m of starterMemories) {
+      if (agentExists(m.agent_id)) {
+        insertMem.run(
+          m.id,
+          m.agent_id,
+          m.scope,
+          m.scope_id,
+          m.memory_type,
+          m.content,
+          m.importance,
+        );
+        insertFts.run(m.id, m.content);
+      }
+    }
+  }
+
+  db.prepare(
+    `INSERT OR REPLACE INTO workspace_meta (key, value) VALUES ('seeded_skills_and_memories_v1', '1')`,
+  ).run();
+}
+
 export function seedDefaultWorkspace(
   db: SQLiteDatabase,
   loadedToolsMap: Map<string, ToolInstance>,
@@ -222,6 +396,7 @@ export function seedDefaultWorkspace(
     }
 
     seedDefaultSession(db);
+    seedDefaultSkillsAndMemories(db);
   });
 
   tx();

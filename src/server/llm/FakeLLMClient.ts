@@ -206,66 +206,122 @@ export class FakeLLMClient implements LLMClientLike {
       };
     }
 
-    // 1. Check native tools before orchestration control tools (if not already called in this step)
-    const alreadyCalledNative = params.messages.some(
-      (m) =>
-        m.role === 'assistant' &&
-        m.tool_calls?.some((tc) => !['handoff_to', 'ask_agent', 'post_message', 'finish_task'].includes(tc.function.name)),
-    );
-
-    if (!alreadyCalledNative) {
-      // Bash command detection for HITL demo
-      if (toolNames.has('execute_bash')) {
-        const cmdMatch = userMsg.match(/`([^`]+)`/) || userMsg.match(/\b(df -h|ls -la|pwd|uname -a|date)\b/);
-        const cmd = cmdMatch ? cmdMatch[1] : 'df -h';
-        if (/disk|df|shell|bash|command|ls|files|system/i.test(userMsg)) {
-          return {
-            reasoning: maybeReason(`Preparing to run "${cmd}" via execute_bash (requires human approval).`),
-            toolCalls: [{ name: 'execute_bash', arguments: { command: cmd } }],
-          };
+    // 1. Check native tools before orchestration control tools (per tool, so multiple native tools can execute in sequence)
+    const calledToolNames = new Set<string>();
+    for (const m of params.messages) {
+      if (m.role === 'assistant' && m.tool_calls) {
+        for (const tc of m.tool_calls) {
+          calledToolNames.add(tc.function.name);
         }
       }
+    }
 
-      // Math calculation detection
-      if (toolNames.has('calculate_math')) {
-        const expr = extractMathExpression(userMsg);
-        if (expr) {
-          return {
-            reasoning: maybeReason(`Evaluating expression ${expr} with calculate_math.`),
-            toolCalls: [{ name: 'calculate_math', arguments: { expression: expr } }],
-          };
-        }
+    // Bash command detection for HITL demo
+    if (toolNames.has('execute_bash') && !calledToolNames.has('execute_bash')) {
+      const cmdMatch = userMsg.match(/`([^`]+)`/) || userMsg.match(/\b(df -h|ls -la|pwd|uname -a|date)\b/);
+      const cmd = cmdMatch ? cmdMatch[1] : 'df -h';
+      if (/disk|df|shell|bash|command|ls|files|system/i.test(userMsg)) {
+        return {
+          reasoning: maybeReason(`Preparing to run "${cmd}" via execute_bash (requires human approval).`),
+          toolCalls: [{ name: 'execute_bash', arguments: { command: cmd } }],
+        };
       }
+    }
 
-      // Weather detection
-      if (toolNames.has('get_weather')) {
-        const cityMatch = userMsg.match(/\b(Tokyo|London|New York|San Francisco|Berlin|Dubai)\b/i);
-        if (cityMatch || /weather|temperature|forecast/i.test(userMsg)) {
-          const city = cityMatch ? cityMatch[1] : 'Tokyo';
-          return {
-            reasoning: maybeReason(`Looking up weather conditions for ${city}.`),
-            toolCalls: [{ name: 'get_weather', arguments: { city } }],
-          };
-        }
+    // Math calculation detection
+    if (toolNames.has('calculate_math') && !calledToolNames.has('calculate_math')) {
+      const expr = extractMathExpression(userMsg);
+      if (expr) {
+        return {
+          reasoning: maybeReason(`Evaluating expression ${expr} with calculate_math.`),
+          toolCalls: [{ name: 'calculate_math', arguments: { expression: expr } }],
+        };
       }
+    }
 
-      // Notes detection
-      if (toolNames.has('manage_notes')) {
-        if (/note|memo|record|save/i.test(userMsg)) {
-          return {
-            reasoning: maybeReason('Saving summary entry to shared notes store.'),
-            toolCalls: [
-              {
-                name: 'manage_notes',
-                arguments: {
-                  action: 'save',
-                  title: 'workspace_summary',
-                  content: userMsg.slice(0, 120),
-                },
+    // Weather detection
+    if (toolNames.has('get_weather') && !calledToolNames.has('get_weather')) {
+      const cityMatch = userMsg.match(/\b(Tokyo|London|New York|San Francisco|Berlin|Dubai)\b/i);
+      if (cityMatch || /weather|temperature|forecast/i.test(userMsg)) {
+        const city = cityMatch ? cityMatch[1] : 'Tokyo';
+        return {
+          reasoning: maybeReason(`Looking up weather conditions for ${city}.`),
+          toolCalls: [{ name: 'get_weather', arguments: { city } }],
+        };
+      }
+    }
+
+    // Notes detection
+    if (toolNames.has('manage_notes') && !calledToolNames.has('manage_notes')) {
+      if (/note|memo|record|save/i.test(userMsg) && !/memory|remember/i.test(userMsg)) {
+        return {
+          reasoning: maybeReason('Saving summary entry to shared notes store.'),
+          toolCalls: [
+            {
+              name: 'manage_notes',
+              arguments: {
+                action: 'save',
+                title: 'workspace_summary',
+                content: userMsg.slice(0, 120),
               },
-            ],
-          };
-        }
+            },
+          ],
+        };
+      }
+    }
+
+    // Agent memory detection (remember / recall)
+    if (toolNames.has('manage_memory') && !calledToolNames.has('manage_memory')) {
+      const rememberMatch = userMsg.match(/(?:remember\s+that|save\s+(?:to\s+)?memory[:\s]*)\s*(.+)/i);
+      if (rememberMatch) {
+        return {
+          reasoning: maybeReason('Storing persistent agent memory via manage_memory.'),
+          toolCalls: [
+            {
+              name: 'manage_memory',
+              arguments: {
+                action: 'remember',
+                content: rememberMatch[1].trim().slice(0, 300),
+                memory_type: 'fact',
+                scope: 'global',
+                importance: 4,
+              },
+            },
+          ],
+        };
+      }
+      if (/\b(recall|what do you remember|check memory)\b/i.test(userMsg)) {
+        return {
+          reasoning: maybeReason('Querying persistent agent memories via manage_memory.'),
+          toolCalls: [
+            {
+              name: 'manage_memory',
+              arguments: {
+                action: 'recall',
+                query: userMsg.slice(0, 100),
+                limit: 5,
+              },
+            },
+          ],
+        };
+      }
+    }
+
+    // Custom skill loader detection (testing_qa or explicit skill request)
+    if (toolNames.has('load_skill') && !calledToolNames.has('load_skill')) {
+      const loadSkillDef = availableTools.find((t) => t.name === 'load_skill');
+      const skillEnum: string[] = loadSkillDef?.parameters?.properties?.skill_name?.enum ?? [];
+      if (skillEnum.length > 0 && /\b(test plan|testing_qa|testing skill|qa checklist|run regression)\b/i.test(userMsg)) {
+        const chosenSkill = skillEnum.includes('testing_qa') ? 'testing_qa' : skillEnum[0];
+        return {
+          reasoning: maybeReason(`Loading assigned custom skill "${chosenSkill}" before building response.`),
+          toolCalls: [
+            {
+              name: 'load_skill',
+              arguments: { skill_name: chosenSkill },
+            },
+          ],
+        };
       }
     }
 
@@ -304,7 +360,7 @@ export class FakeLLMClient implements LLMClientLike {
       const askDef = availableTools.find((t) => t.name === 'ask_agent');
       const workerIds: string[] = askDef?.parameters?.properties?.targetAgent?.enum ?? [];
 
-      if (toolMsgs.length === 0 && workerIds.length > 0) {
+      if (!calledToolNames.has('ask_agent') && workerIds.length > 0) {
         return {
           reasoning: maybeReason(`Delegating subtasks across ${workerIds.length} worker(s).`),
           toolCalls: workerIds.map((wid) => ({

@@ -123,6 +123,56 @@ export function initDatabase(dbPath: string = './data/agents.db'): SQLiteDatabas
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS agent_memories (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'team', 'session')),
+      scope_id TEXT DEFAULT NULL,
+      memory_type TEXT NOT NULL DEFAULT 'fact' CHECK (memory_type IN ('fact', 'preference', 'lesson')),
+      content TEXT NOT NULL,
+      importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
+      access_count INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_agent_memories_agent_scope
+      ON agent_memories(agent_id, scope, scope_id);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts USING fts5(
+      memory_id UNINDEXED,
+      content
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_agent_memories_delete_fts
+    AFTER DELETE ON agent_memories
+    BEGIN
+      DELETE FROM agent_memories_fts WHERE memory_id = OLD.id;
+    END;
+
+    CREATE TABLE IF NOT EXISTS skills (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      description TEXT NOT NULL,
+      instructions TEXT NOT NULL,
+      recommended_tools TEXT NOT NULL DEFAULT '[]',
+      trigger_keywords TEXT NOT NULL DEFAULT '[]',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_skills (
+      agent_id TEXT NOT NULL,
+      skill_id TEXT NOT NULL,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (agent_id, skill_id),
+      FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE,
+      FOREIGN KEY (skill_id) REFERENCES skills(id) ON DELETE CASCADE
+    );
   `);
 
   // Safe migration for pre-existing team_runs tables missing session_id

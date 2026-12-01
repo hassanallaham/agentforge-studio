@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Bot,
   Cpu,
   History,
@@ -16,25 +17,28 @@ import { LiveConsole } from './components/LiveConsole';
 import { ProvidersView } from './components/ProvidersView';
 import { RunHistory } from './components/RunHistory';
 import { SessionsView } from './components/SessionsView';
+import { SkillsView } from './components/SkillsView';
 import { TeamsView } from './components/TeamsView';
 import type {
   AgentRecord,
   PendingApproval,
   ProviderRecord,
   SessionRecord,
+  SkillRecord,
   TeamRecord,
   TimelineItem,
   ToolRecord,
 } from './types/studio';
 import { reduceTimelineEvent } from './utils/timelineReducer';
 
-type NavView = 'console' | 'sessions' | 'teams' | 'agents' | 'providers' | 'history';
+type NavView = 'console' | 'sessions' | 'teams' | 'agents' | 'skills' | 'providers' | 'history';
 
 const NAV_ITEMS: Array<{ key: NavView; label: string; icon: typeof Terminal }> = [
   { key: 'console', label: 'Live Console', icon: Terminal },
   { key: 'sessions', label: 'Sessions', icon: Layers },
   { key: 'teams', label: 'Teams', icon: Users },
   { key: 'agents', label: 'Agents', icon: Bot },
+  { key: 'skills', label: 'Custom Skills', icon: BookOpen },
   { key: 'providers', label: 'Providers', icon: Cpu },
   { key: 'history', label: 'Run History', icon: History },
 ];
@@ -43,7 +47,8 @@ const VIEW_TITLES: Record<NavView, string> = {
   console: 'Live Console',
   sessions: 'Orchestration Sessions',
   teams: 'Multi-Agent Teams',
-  agents: 'Agent Definitions',
+  agents: 'Agent Definitions & Memories',
+  skills: 'Custom Agent Skills',
   providers: 'LLM Providers & Models',
   history: 'Run History & Replay',
 };
@@ -55,6 +60,7 @@ export default function App() {
   const [providers, setProviders] = useState<ProviderRecord[]>([]);
   const [tools, setTools] = useState<ToolRecord[]>([]);
   const [agents, setAgents] = useState<AgentRecord[]>([]);
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [teams, setTeams] = useState<TeamRecord[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
 
@@ -76,16 +82,18 @@ export default function App() {
   }, []);
 
   const refreshCatalog = useCallback(async () => {
-    const [pRes, tRes, aRes, tmRes, sRes] = await Promise.all([
+    const [pRes, tRes, aRes, skRes, tmRes, sRes] = await Promise.all([
       fetch('/api/providers').then((r) => r.json()),
       fetch('/api/tools').then((r) => r.json()),
       fetch('/api/agents').then((r) => r.json()),
+      fetch('/api/skills').then((r) => r.json()),
       fetch('/api/teams').then((r) => r.json()),
       fetch('/api/sessions').then((r) => r.json()),
     ]);
     setProviders(pRes);
     setTools(tRes);
     setAgents(aRes);
+    setSkills(skRes);
     setTeams(tmRes);
     setSessions(sRes);
 
@@ -218,6 +226,7 @@ export default function App() {
     if (key === 'sessions') return sessions.length;
     if (key === 'teams') return teams.length;
     if (key === 'agents') return agents.length;
+    if (key === 'skills') return skills.length;
     if (key === 'providers') return providers.length;
     return null;
   };
@@ -407,6 +416,17 @@ export default function App() {
               agents={agents}
               providers={providers}
               tools={tools}
+              skills={skills}
+              onRefresh={refreshCatalog}
+              onNotify={notify}
+            />
+          )}
+
+          {activeView === 'skills' && (
+            <SkillsView
+              skills={skills}
+              tools={tools}
+              agents={agents}
               onRefresh={refreshCatalog}
               onNotify={notify}
             />

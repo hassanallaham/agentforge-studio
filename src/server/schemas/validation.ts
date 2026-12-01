@@ -84,6 +84,7 @@ export const createAgentSchema = z.object({
     .max(8000),
   temperature: z.number().min(0).max(2).optional().default(0.7),
   tool_ids: z.array(z.string().trim().min(1)).optional().default([]),
+  skill_ids: z.array(z.string().trim().min(1)).optional().default([]),
 });
 
 export const updateAgentSchema = z
@@ -96,10 +97,74 @@ export const updateAgentSchema = z
     system_prompt_template: z.string().trim().min(1).max(8000).optional(),
     temperature: z.number().min(0).max(2).optional(),
     tool_ids: z.array(z.string().trim().min(1)).optional(),
+    skill_ids: z.array(z.string().trim().min(1)).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'At least one field must be provided for update',
   });
+
+export const memoryScopeSchema = z.enum(['global', 'team', 'session']);
+export const memoryTypeSchema = z.enum(['fact', 'preference', 'lesson']);
+
+export const createMemorySchema = z.object({
+  content: z.string().trim().min(2, 'Memory content is required').max(2000),
+  scope: memoryScopeSchema.optional().default('global'),
+  scope_id: z.string().trim().max(120).nullable().optional().default(null),
+  memory_type: memoryTypeSchema.optional().default('fact'),
+  importance: z.number().int().min(1).max(5).optional().default(3),
+});
+
+export const updateMemorySchema = z
+  .object({
+    content: z.string().trim().min(2).max(2000).optional(),
+    scope: memoryScopeSchema.optional(),
+    scope_id: z.string().trim().max(120).nullable().optional(),
+    memory_type: memoryTypeSchema.optional(),
+    importance: z.number().int().min(1).max(5).optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one field must be provided for update',
+  });
+
+export const createSkillSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Skill identifier is required')
+    .max(80)
+    .regex(/^[a-zA-Z0-9_-]+$/, 'Skill identifier must contain only letters, numbers, underscores, or hyphens')
+    .optional(),
+  display_name: z.string().trim().min(2, 'Skill name is required').max(120),
+  description: z.string().trim().min(5, 'Short description is required').max(400),
+  instructions: z.string().trim().min(10, 'Skill instructions markdown is required').max(16000),
+  recommended_tools: z.array(z.string().trim().min(1)).optional().default([]),
+  trigger_keywords: z.array(z.string().trim().min(1)).optional().default([]),
+  is_active: z.boolean().optional().default(true),
+});
+
+export const updateSkillSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(2)
+      .max(80)
+      .regex(/^[a-zA-Z0-9_-]+$/)
+      .optional(),
+    display_name: z.string().trim().min(2).max(120).optional(),
+    description: z.string().trim().min(5).max(400).optional(),
+    instructions: z.string().trim().min(10).max(16000).optional(),
+    recommended_tools: z.array(z.string().trim().min(1)).optional(),
+    trigger_keywords: z.array(z.string().trim().min(1)).optional(),
+    is_active: z.boolean().optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one field must be provided for update',
+  });
+
+export const setAgentSkillsSchema = z.object({
+  skill_ids: z.array(z.string().trim().min(1)),
+});
 
 export const teamMemberInputSchema = z.object({
   agent_id: z.string().trim().min(1, 'agent_id is required'),

@@ -5,6 +5,8 @@ import { FakeLLMClient } from '../llm/FakeLLMClient.ts';
 import { Agent } from '../models/Agent.ts';
 import type { LLMClientLike, TeamMode, ToolInstance } from '../types.ts';
 import { decryptSecret } from '../utils/crypto.ts';
+import { createManageMemoryTool, retrieveRelevantMemories } from './memoryService.ts';
+import { createLoadSkillTool, listSkillsForAgent, matchTriggeredSkills } from './skillService.ts';
 
 interface MemberRow {
   id: string;
@@ -50,7 +52,11 @@ export function buildTeamRunnerFromDb(
   db: SQLiteDatabase,
   teamId: string,
   loadedToolsMap: Map<string, ToolInstance>,
-  options?: { clientOverride?: LLMClientLike },
+  options?: {
+    clientOverride?: LLMClientLike;
+    sessionId?: string | null;
+    userPrompt?: string;
+  },
 ): { runner: TeamRunner; runOptions: ExecutionContextOptions; team: TeamRow } {
   const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(teamId) as TeamRow | undefined;
   if (!team) {
@@ -91,6 +97,30 @@ export function buildTeamRunnerFromDb(
       .map((r) => loadedToolsMap.get(r.tool_id))
       .filter((t): t is ToolInstance => Boolean(t));
 
+    // Attach persistent per-agent memory tool
+    tools.push(
+      createManageMemoryTool(db, {
+        agentId: row.id,
+        teamId: team.id,
+        sessionId: options?.sessionId ?? null,
+      }),
+    );
+
+    // Retrieve relevant memories and enabled skills for this agent
+    const memories = retrieveRelevantMemories(db, {
+      agentId: row.id,
+      query: options?.userPrompt ?? '',
+      teamId: team.id,
+      sessionId: options?.sessionId ?? null,
+      limit: 6,
+    });
+
+    const assignedSkills = listSkillsForAgent(db, row.id);
+    const matchedSkills = matchTriggeredSkills(assignedSkills, options?.userPrompt ?? '');
+    if (assignedSkills.length > 0) {
+      tools.push(createLoadSkillTool(assignedSkills));
+    }
+
     const llmClient =
       options?.clientOverride ??
       createLLMClientForProvider({
@@ -109,6 +139,8 @@ export function buildTeamRunnerFromDb(
       systemPromptTemplate: row.system_prompt_template,
       temperature: row.temperature ?? 0.7,
       tools,
+      memories,
+      skills: matchedSkills,
       llmClient,
     });
   });

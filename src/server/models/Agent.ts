@@ -1,4 +1,14 @@
-import type { LLMClientLike, ProviderType, ReasoningMode, SequenceInfo, ToolInstance } from '../types.ts';
+import type {
+  AgentMemoryRecord,
+  LLMClientLike,
+  ProviderType,
+  ReasoningMode,
+  SequenceInfo,
+  SkillRecord,
+  ToolInstance,
+} from '../types.ts';
+
+export type AgentPromptSkill = SkillRecord & { autoActivated?: boolean };
 
 export interface AgentConfig {
   id: string;
@@ -10,6 +20,8 @@ export interface AgentConfig {
   systemPromptTemplate?: string;
   temperature?: number;
   tools?: ToolInstance[];
+  memories?: AgentMemoryRecord[];
+  skills?: AgentPromptSkill[];
   llmClient: LLMClientLike;
 }
 
@@ -23,6 +35,8 @@ export class Agent {
   systemPromptTemplate: string;
   temperature: number;
   tools: ToolInstance[];
+  memories: AgentMemoryRecord[];
+  skills: AgentPromptSkill[];
   llmClient: LLMClientLike;
 
   constructor({
@@ -35,6 +49,8 @@ export class Agent {
     systemPromptTemplate = 'You are a helpful AI assistant.',
     temperature = 0.7,
     tools = [],
+    memories = [],
+    skills = [],
     llmClient,
   }: AgentConfig) {
     if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) {
@@ -55,7 +71,38 @@ export class Agent {
     this.systemPromptTemplate = systemPromptTemplate;
     this.temperature = temperature;
     this.tools = tools;
+    this.memories = memories;
+    this.skills = skills;
     this.llmClient = llmClient;
+  }
+
+  _buildMemoryBlock(): string {
+    if (this.memories.length === 0) return '';
+    const lines = this.memories.map(
+      (m) => `- [${m.memory_type}/${m.scope}/p${m.importance}] ${m.content}`,
+    );
+    return `<agent_memory>\nRelevant persistent memories for ${this.name}:\n${lines.join('\n')}\n</agent_memory>`;
+  }
+
+  _buildSkillsBlock(): string {
+    if (this.skills.length === 0) return '';
+    const catalogLines = this.skills.map(
+      (s) => `- **${s.name}** (${s.display_name}): ${s.description}`,
+    );
+    const activeBlocks = this.skills
+      .filter((s) => s.autoActivated)
+      .map((s) => `### Active Skill: ${s.display_name} (\`${s.name}\`)\n${s.instructions}`);
+
+    const parts = [
+      `<agent_skills>`,
+      `Available custom skills (call \`load_skill\` with \`skill_name\` anytime to read full SOP instructions):`,
+      catalogLines.join('\n'),
+    ];
+    if (activeBlocks.length > 0) {
+      parts.push('', ...activeBlocks);
+    }
+    parts.push('</agent_skills>');
+    return parts.join('\n');
   }
 
   buildSystemPrompt({
@@ -75,6 +122,8 @@ export class Agent {
       supervisorId,
       sequenceInfo,
     });
+    const memoryBlock = this._buildMemoryBlock();
+    const skillsBlock = this._buildSkillsBlock();
 
     const peers = Array.from(agentsMap.values()).filter((a) => a.id !== this.id);
     const rosterDescription = peers
@@ -92,6 +141,18 @@ export class Agent {
         .replace(/\{\{ROLE_INSTRUCTIONS\}\}/g, teamProtocol);
     } else {
       finalPrompt = `${finalPrompt.trim()}\n\n${teamProtocol}`;
+    }
+
+    if (finalPrompt.includes('{{AGENT_MEMORY}}')) {
+      finalPrompt = finalPrompt.replace(/\{\{AGENT_MEMORY\}\}/g, memoryBlock);
+    } else if (memoryBlock) {
+      finalPrompt = `${finalPrompt.trim()}\n\n${memoryBlock}`;
+    }
+
+    if (finalPrompt.includes('{{AGENT_SKILLS}}')) {
+      finalPrompt = finalPrompt.replace(/\{\{AGENT_SKILLS\}\}/g, skillsBlock);
+    } else if (skillsBlock) {
+      finalPrompt = `${finalPrompt.trim()}\n\n${skillsBlock}`;
     }
 
     return finalPrompt

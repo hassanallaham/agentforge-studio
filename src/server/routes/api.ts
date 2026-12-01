@@ -5,22 +5,45 @@ import type { TeamRunner } from '../engine/TeamRunner.ts';
 import {
   approvalDecisionSchema,
   createAgentSchema,
+  createMemorySchema,
   createProviderModelSchema,
   createProviderSchema,
   createSessionSchema,
+  createSkillSchema,
   createTeamSchema,
   formatZodError,
+  memoryScopeSchema,
+  memoryTypeSchema,
   runTeamSchema,
+  setAgentSkillsSchema,
   updateAgentSchema,
+  updateMemorySchema,
   updateProviderModelSchema,
   updateProviderSchema,
   updateSessionSchema,
+  updateSkillSchema,
   updateTeamSchema,
 } from '../schemas/validation.ts';
+import {
+  clearAgentMemories,
+  createAgentMemory,
+  deleteAgentMemory,
+  listAgentMemories,
+  updateAgentMemory,
+} from '../services/memoryService.ts';
 import {
   discoverAndSyncProviderModels,
   listProviderModelsFromDb,
 } from '../services/providerModelDiscovery.ts';
+import {
+  createSkill,
+  deleteSkill,
+  getSkillById,
+  listSkills,
+  listSkillsForAgent,
+  setSkillsForAgent,
+  updateSkill,
+} from '../services/skillService.ts';
 import { buildTeamRunnerFromDb } from '../services/teamHydrator.ts';
 import { syncToolsWithDatabase } from '../services/toolRegistry.ts';
 import type { LLMClientLike, RunEventRecord, ToolInstance } from '../types.ts';
@@ -73,6 +96,8 @@ export function createApiRouter(
     const agentsCount = (db.prepare('SELECT COUNT(*) as c FROM agents').get() as { c: number }).c;
     const teamsCount = (db.prepare('SELECT COUNT(*) as c FROM teams').get() as { c: number }).c;
     const sessionsCount = (db.prepare('SELECT COUNT(*) as c FROM sessions').get() as { c: number }).c;
+    const skillsCount = (db.prepare('SELECT COUNT(*) as c FROM skills WHERE is_active = 1').get() as { c: number }).c;
+    const memoriesCount = (db.prepare('SELECT COUNT(*) as c FROM agent_memories').get() as { c: number }).c;
     res.json({
       status: 'ok',
       toolsCount,
@@ -80,6 +105,8 @@ export function createApiRouter(
       agentsCount,
       teamsCount,
       sessionsCount,
+      skillsCount,
+      memoriesCount,
     });
   });
 
@@ -426,6 +453,11 @@ export function createApiRouter(
       )
       .all(agentRow.id) as Array<{ id: string; name: string; display_name: string; requires_approval: number }>;
 
+    const agentSkills = listSkillsForAgent(db, agentRow.id);
+    const memCountRow = db
+      .prepare('SELECT COUNT(*) as c FROM agent_memories WHERE agent_id = ?')
+      .get(agentRow.id) as { c: number };
+
     return {
       ...agentRow,
       tool_ids: toolRows.map((t) => t.id),
@@ -433,6 +465,14 @@ export function createApiRouter(
         ...t,
         requires_approval: Boolean(t.requires_approval),
       })),
+      skill_ids: agentSkills.map((s) => s.id),
+      skills: agentSkills.map((s) => ({
+        id: s.id,
+        name: s.name,
+        display_name: s.display_name,
+        description: s.description,
+      })),
+      memory_count: memCountRow.c,
     };
   };
 
@@ -481,6 +521,7 @@ export function createApiRouter(
       system_prompt_template,
       temperature,
       tool_ids,
+      skill_ids,
     } = parsed.data;
 
     const providerExists = db.prepare('SELECT id FROM providers WHERE id = ?').get(provider_id);
@@ -495,6 +536,13 @@ export function createApiRouter(
       }
     }
 
+    for (const skillId of skill_ids) {
+      const skillExists = db.prepare('SELECT id FROM skills WHERE id = ?').get(skillId);
+      if (!skillExists) {
+        return res.status(400).json({ error: `Skill "${skillId}" does not exist.` });
+      }
+    }
+
     const id = `${slugify(name)}_${crypto.randomBytes(2).toString('hex')}`;
 
     const insertTx = db.transaction(() => {
@@ -506,6 +554,11 @@ export function createApiRouter(
       const linkTool = db.prepare('INSERT INTO agent_tools (agent_id, tool_id) VALUES (?, ?)');
       for (const toolId of tool_ids) {
         linkTool.run(id, toolId);
+      }
+
+      const linkSkill = db.prepare('INSERT INTO agent_skills (agent_id, skill_id, is_enabled) VALUES (?, ?, 1)');
+      for (const skillId of Array.from(new Set(skill_ids))) {
+        linkSkill.run(id, skillId);
       }
     });
 
@@ -553,6 +606,15 @@ export function createApiRouter(
       }
     }
 
+    if (data.skill_ids) {
+      for (const skillId of data.skill_ids) {
+        const skillExists = db.prepare('SELECT id FROM skills WHERE id = ?').get(skillId);
+        if (!skillExists) {
+          return res.status(400).json({ error: `Skill "${skillId}" does not exist.` });
+        }
+      }
+    }
+
     const updateTx = db.transaction(() => {
       db.prepare(
         `UPDATE agents
@@ -575,6 +637,10 @@ export function createApiRouter(
         for (const toolId of data.tool_ids) {
           linkTool.run(agentId, toolId);
         }
+      }
+
+      if (data.skill_ids) {
+        setSkillsForAgent(db, agentId, data.skill_ids);
       }
     });
 
@@ -602,6 +668,226 @@ export function createApiRouter(
     db.prepare('DELETE FROM agents WHERE id = ?').run(agentId);
     logger.info('agents', `Deleted agent ${agentId}`);
     res.json({ deleted: true, id: agentId });
+  });
+
+  // ===========================================================================
+  // AGENT MEMORIES CRUD ROUTES
+  // ===========================================================================
+  router.get('/memories', (req: Request, res: Response) => {
+    const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
+    const rawScope = typeof req.query.scope === 'string' ? req.query.scope : undefined;
+    const rawType = typeof req.query.memoryType === 'string' ? req.query.memoryType : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+
+    const scopeParsed = rawScope ? memoryScopeSchema.safeParse(rawScope) : null;
+    if (scopeParsed && !scopeParsed.success) {
+      return res.status(400).json({ error: 'Invalid scope filter.' });
+    }
+    const typeParsed = rawType ? memoryTypeSchema.safeParse(rawType) : null;
+    if (typeParsed && !typeParsed.success) {
+      return res.status(400).json({ error: 'Invalid memoryType filter.' });
+    }
+
+    res.json(
+      listAgentMemories(db, {
+        agentId,
+        scope: scopeParsed?.data,
+        memoryType: typeParsed?.data,
+        search,
+      }),
+    );
+  });
+
+  router.get('/agents/:agentId/memories', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId);
+    const agentExists = db.prepare('SELECT id FROM agents WHERE id = ?').get(agentId);
+    if (!agentExists) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+
+    const rawScope = typeof req.query.scope === 'string' ? req.query.scope : undefined;
+    const rawType = typeof req.query.memoryType === 'string' ? req.query.memoryType : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+
+    const scopeParsed = rawScope ? memoryScopeSchema.safeParse(rawScope) : null;
+    if (scopeParsed && !scopeParsed.success) {
+      return res.status(400).json({ error: 'Invalid scope filter.' });
+    }
+    const typeParsed = rawType ? memoryTypeSchema.safeParse(rawType) : null;
+    if (typeParsed && !typeParsed.success) {
+      return res.status(400).json({ error: 'Invalid memoryType filter.' });
+    }
+
+    res.json(
+      listAgentMemories(db, {
+        agentId,
+        scope: scopeParsed?.data,
+        memoryType: typeParsed?.data,
+        search,
+      }),
+    );
+  });
+
+  router.post('/agents/:agentId/memories', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId);
+    const agentExists = db.prepare('SELECT id FROM agents WHERE id = ?').get(agentId);
+    if (!agentExists) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+
+    const parsed = createMemorySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const created = createAgentMemory(db, {
+      agent_id: agentId,
+      ...parsed.data,
+    });
+    logger.info('memories', `Added ${created.memory_type} memory for agent ${agentId}`, {
+      memoryId: created.id,
+      scope: created.scope,
+    });
+    res.status(201).json(created);
+  });
+
+  const handleUpdateMemory = (req: Request, res: Response) => {
+    const memoryId = String(req.params.memoryId);
+    const parsed = updateMemorySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    const updated = updateAgentMemory(db, memoryId, parsed.data);
+    if (!updated) {
+      return res.status(404).json({ error: 'Memory not found.' });
+    }
+    logger.info('memories', `Updated memory ${memoryId}`);
+    res.json(updated);
+  };
+
+  router.put('/memories/:memoryId', handleUpdateMemory);
+  router.patch('/memories/:memoryId', handleUpdateMemory);
+
+  router.delete('/memories/:memoryId', (req: Request, res: Response) => {
+    const memoryId = String(req.params.memoryId);
+    if (!deleteAgentMemory(db, memoryId)) {
+      return res.status(404).json({ error: 'Memory not found.' });
+    }
+    logger.info('memories', `Deleted memory ${memoryId}`);
+    res.json({ deleted: true, id: memoryId });
+  });
+
+  router.delete('/agents/:agentId/memories', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId);
+    const agentExists = db.prepare('SELECT id FROM agents WHERE id = ?').get(agentId);
+    if (!agentExists) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+    const rawScope = typeof req.query.scope === 'string' ? req.query.scope : undefined;
+    const scopeParsed = rawScope ? memoryScopeSchema.safeParse(rawScope) : null;
+    if (scopeParsed && !scopeParsed.success) {
+      return res.status(400).json({ error: 'Invalid scope filter.' });
+    }
+    const deletedCount = clearAgentMemories(db, agentId, scopeParsed?.data);
+    logger.info('memories', `Cleared ${deletedCount} memories for agent ${agentId}`);
+    res.json({ deletedCount, agentId });
+  });
+
+  // ===========================================================================
+  // CUSTOM SKILLS CRUD & AGENT ASSIGNMENT ROUTES
+  // ===========================================================================
+  router.get('/skills', (req: Request, res: Response) => {
+    const activeOnly = req.query.active === 'true' || req.query.active === '1';
+    res.json(listSkills(db, activeOnly));
+  });
+
+  router.get('/skills/:skillId', (req: Request, res: Response) => {
+    const skill = getSkillById(db, String(req.params.skillId));
+    if (!skill) {
+      return res.status(404).json({ error: 'Skill not found.' });
+    }
+    res.json(skill);
+  });
+
+  router.post('/skills', (req: Request, res: Response) => {
+    const parsed = createSkillSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    try {
+      const created = createSkill(db, parsed.data);
+      logger.info('skills', `Created skill "${created.display_name}" (${created.name})`, {
+        id: created.id,
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(409).json({ error: msg });
+    }
+  });
+
+  const handleUpdateSkill = (req: Request, res: Response) => {
+    const skillId = String(req.params.skillId);
+    const parsed = updateSkillSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    try {
+      const updated = updateSkill(db, skillId, parsed.data);
+      if (!updated) {
+        return res.status(404).json({ error: 'Skill not found.' });
+      }
+      logger.info('skills', `Updated skill ${skillId}`);
+      res.json(updated);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(409).json({ error: msg });
+    }
+  };
+
+  router.put('/skills/:skillId', handleUpdateSkill);
+  router.patch('/skills/:skillId', handleUpdateSkill);
+
+  router.delete('/skills/:skillId', (req: Request, res: Response) => {
+    const skillId = String(req.params.skillId);
+    if (!deleteSkill(db, skillId)) {
+      return res.status(404).json({ error: 'Skill not found.' });
+    }
+    logger.info('skills', `Deleted skill ${skillId}`);
+    res.json({ deleted: true, id: skillId });
+  });
+
+  router.put('/agents/:agentId/skills', (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId);
+    const agentRow = db
+      .prepare(
+        `SELECT a.*, p.name as provider_name, p.provider_type
+         FROM agents a JOIN providers p ON p.id = a.provider_id WHERE a.id = ?`,
+      )
+      .get(agentId) as Record<string, any> | undefined;
+
+    if (!agentRow) {
+      return res.status(404).json({ error: 'Agent not found.' });
+    }
+
+    const parsed = setAgentSkillsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Validation failed', details: formatZodError(parsed.error) });
+    }
+
+    for (const sid of parsed.data.skill_ids) {
+      const exists = db.prepare('SELECT id FROM skills WHERE id = ?').get(sid);
+      if (!exists) {
+        return res.status(400).json({ error: `Skill "${sid}" does not exist.` });
+      }
+    }
+
+    setSkillsForAgent(db, agentId, parsed.data.skill_ids);
+    logger.info('skills', `Assigned ${parsed.data.skill_ids.length} skill(s) to ${agentId}`);
+    res.json(hydrateAgentResponse(agentRow));
   });
 
   // ===========================================================================
@@ -919,6 +1205,8 @@ export function createApiRouter(
     try {
       built = buildTeamRunnerFromDb(db, teamId, loadedToolsMap, {
         clientOverride: options?.clientOverride,
+        sessionId: session_id ?? null,
+        userPrompt: prompt,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

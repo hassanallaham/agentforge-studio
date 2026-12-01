@@ -30,6 +30,10 @@ const SAMPLE_PROMPTS: Record<string, Array<{ label: string; prompt: string }>> =
       label: 'Quick Arithmetic Breakdown',
       prompt: 'Calculate (48 * 120) + 650 and summarize the budget in a shared note.',
     },
+    {
+      label: 'Testing Skill & Memory',
+      prompt: 'Remember that production releases require 100% passing assertions, and produce a QA checklist using your testing skill.',
+    },
   ],
   sequential: [
     {
